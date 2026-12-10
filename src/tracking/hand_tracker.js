@@ -148,6 +148,13 @@ export class HandTracker {
     this.isTracking = false;
     this.isStarting = false;
     this.startPromise = null;
+    this.hasReceivedFirstFrame = false;
+    this.isOpenHandActive = false;
+    this.isHandSteady = false;
+    this.handSteadyTimer = 0;
+    this.prevHandPalm = null;
+    this.handVelocity = 0;
+    this.preloadStarted = false;
     this.mediaStream = null;
     this.frameCallbackId = null;
     this.frameAnimId = null;
@@ -158,12 +165,13 @@ export class HandTracker {
     this.cameraInstance = null;
     this.handsInstance = null;
 
-    // Decouple tracking from rendering: throttle camera inference to 30 FPS
-    this.targetInferenceFPS = 30;
+    // Target camera inference FPS: 60 FPS for ultra-responsive low-latency tracking
+    this.targetInferenceFPS = 60;
     this.inferenceIntervalMs = 1000 / this.targetInferenceFPS;
     this.lastInferenceTime = 0;
     this.inferenceCanvas = null;
     this.inferenceCtx = null;
+    this.customReach = null;
 
     // Control mode: starts as 'webcam' by default, falls back to 'mouse' if camera unavailable or toggled off
     this.controlMode = 'webcam';
@@ -186,15 +194,22 @@ export class HandTracker {
       sensitivityX: 2.8,
       sensitivityY: 2.0,
       sensitivityZ: 2.0,
-      smoothSpeed: 28.0,
+      smoothSpeed: 90.0,
     };
 
     // 1D One Euro Filters for x, y, z, and Y-axis yaw
-    // beta=0.16 on xFilter and zFilter eliminates lag when quickly lunging/reaching for wide shots and midline forward strikes
-    this.xFilter = new OneEuroFilter(1.2, 0.16, 1.0);
-    this.yFilter = new OneEuroFilter(1.2, 0.04, 1.0);
-    this.zFilter = new OneEuroFilter(1.2, 0.16, 1.0);
-    this.yawFilter = new OneEuroFilter(1.2, 0.04, 1.0);
+    // Tuned for near-zero latency on human hand tracking in normalized coordinates [0, 1]:
+    // High beta eliminates tracking latency on rapid arm swings while minCutoff keeps stationary jitter zero.
+    this.xFilter = new OneEuroFilter(2.2, 28.0, 1.0);
+    this.yFilter = new OneEuroFilter(2.2, 28.0, 1.0);
+    this.zFilter = new OneEuroFilter(1.6, 20.0, 1.0);
+    this.yawFilter = new OneEuroFilter(1.5, 2.5, 1.0);
+
+    // Ratio-scaled world velocity & acceleration tracking for near-zero latency prediction
+    this.measuredHandVelocity = new THREE.Vector3();
+    this.measuredHandAcceleration = new THREE.Vector3();
+    this._prevMappedWorldPos = null;
+    this._prevMappedWorldVel = new THREE.Vector3();
 
     // Dynamic rotation & gesture states
     this.currentYaw = 0;
@@ -251,12 +266,14 @@ export class HandTracker {
     // Position & Velocity State
     const isHockey = this.gameMode === 'hockey';
     const baseY = isHockey ? 0.82 : 0.95;
-    const baseZ = isHockey ? -0.65 : -1.45;
+    const baseZ = isHockey ? -0.88 : -1.45;
     this.basePosition = new THREE.Vector3(0, baseY, baseZ);
     this.targetPosition = this.basePosition.clone();
     this.currentPosition = this.basePosition.clone();
     this.previousPosition = this.basePosition.clone();
     this.velocity = new THREE.Vector3();
+    this.reachBoost = 0;
+    this.snapNextTransform = true;
 
     // Orientation State
     this.targetQuaternion = new THREE.Quaternion();
@@ -281,7 +298,7 @@ export class HandTracker {
     const isHockey = mode === 'hockey';
     const baseY = isHockey ? 0.82 : 0.95;
     const baseZ = isHockey
-      ? (this.playerRole === 'client' ? 0.65 : -0.65)
+      ? (this.playerRole === 'client' ? 0.88 : -0.88)
       : (this.playerRole === 'client' ? 1.45 : -1.45);
 
     this.basePosition.set(0, baseY, baseZ);
@@ -290,6 +307,8 @@ export class HandTracker {
     this.currentPosition.copy(this.basePosition);
     this.previousPosition.copy(this.basePosition);
     this.velocity.set(0, 0, 0);
+    this.reachBoost = 0;
+    this.snapNextTransform = true;
 
     this.xFilter.reset();
     this.yFilter.reset();
@@ -302,7 +321,7 @@ export class HandTracker {
     const isHockey = this.gameMode === 'hockey';
     const baseY = isHockey ? 0.82 : 0.95;
     const baseZ = isHockey
-      ? (role === 'client' ? 0.65 : -0.65)
+      ? (role === 'client' ? 0.88 : -0.88)
       : (role === 'client' ? 1.45 : -1.45);
 
     this.basePosition.set(0, baseY, baseZ);
@@ -311,11 +330,26 @@ export class HandTracker {
     this.currentPosition.copy(this.basePosition);
     this.previousPosition.copy(this.basePosition);
     this.velocity.set(0, 0, 0);
+    this.reachBoost = 0;
+    this.snapNextTransform = true;
 
     this.xFilter.reset();
     this.yFilter.reset();
     this.zFilter.reset();
     this.yawFilter.reset();
+  }
+
+  /**
+   * Reset tracker target/current position back to centered starting crease position.
+   */
+  resetPositionToStart() {
+    this.mouseTarget.copy(this.basePosition);
+    this.targetPosition.copy(this.basePosition);
+    this.currentPosition.copy(this.basePosition);
+    this.previousPosition.copy(this.basePosition);
+    this.velocity.set(0, 0, 0);
+    this.swingBoostTimer = 0;
+    this.snapNextTransform = true;
   }
 
   /**
@@ -330,6 +364,7 @@ export class HandTracker {
       this.neutralHand.yaw = src.yaw || 0;
     }
     this.isCalibrated = true;
+    this.snapNextTransform = true;
 
     this.xFilter.reset();
     this.yFilter.reset();
@@ -341,6 +376,34 @@ export class HandTracker {
       neutral: this.neutralHand,
       message: 'Center Position Locked',
     });
+  }
+
+  /**
+   * Set custom reach limits from dynamic reach calibration (comfortable Left, Right, Forward, Back extents).
+   * @param {Object|null} limits { left, right, forward, backward }
+   */
+  setCustomReachLimits(limits) {
+    if (!limits) {
+      this.customReach = null;
+      return;
+    }
+    this.customReach = {
+      left: typeof limits.left === 'number' ? Math.min(-0.04, limits.left) : -0.16,
+      right: typeof limits.right === 'number' ? Math.max(0.04, limits.right) : 0.16,
+      forward: typeof limits.forward === 'number' ? Math.max(0.04, limits.forward) : 0.14,
+      backward: typeof limits.backward === 'number' ? Math.min(-0.04, limits.backward) : -0.10,
+    };
+  }
+
+  /**
+   * Get currently active custom reach limits, if calibrated.
+   */
+  getCustomReachLimits() {
+    return this.customReach ? { ...this.customReach } : null;
+  }
+
+  clearCustomReachLimits() {
+    this.customReach = null;
   }
 
   /**
@@ -373,15 +436,15 @@ export class HandTracker {
       // Moving mouse DOWN on screen (normY < 0) pulls BACKWARD (-Z for host, +Z for client)
       let targetZ;
       if (isHockey) {
-        // Air Hockey: P1 ranges from goal (-1.02m) up to the midline (-0.005m)
-        // Moving mouse up (normY > 0) advances towards the midline
-        // Moving mouse down (normY < 0) retreats towards the goal
-        const centerOffset = this.playerRole === 'client' ? 0.5125 : -0.5125;
-        const forwardReach = normY * 0.52;
+        // Air Hockey: P1 starts centered inside goal crease semi-circle (-0.88m)
+        // Moving mouse up (normY > 0) advances all the way to the midline (-0.005m)
+        // Moving mouse down (normY < 0) retreats back to the goal rail (-1.02m)
+        const baseZ = this.playerRole === 'client' ? 0.88 : -0.88;
+        const forwardReach = normY >= 0 ? normY * 0.90 : normY * 0.16;
         if (this.playerRole === 'host') {
-          targetZ = THREE.MathUtils.clamp(centerOffset + forwardReach, limits.minZ, limits.maxZ);
+          targetZ = THREE.MathUtils.clamp(baseZ + forwardReach, limits.minZ, limits.maxZ);
         } else {
-          targetZ = THREE.MathUtils.clamp(centerOffset - forwardReach, limits.minZ, limits.maxZ);
+          targetZ = THREE.MathUtils.clamp(baseZ - forwardReach, limits.minZ, limits.maxZ);
         }
       } else {
         if (this.playerRole === 'host') {
@@ -433,11 +496,40 @@ export class HandTracker {
     });
   }
 
+  /**
+   * Preload & warm up MediaPipe Hands in the background on startup
+   * Eliminates the 2-4s WASM download/compilation delay when camera is activated.
+   */
+  preload() {
+    if (this.preloadStarted) return;
+    this.preloadStarted = true;
+    ensureHandsLibrary()
+      .then(() => {
+        if (!this.handsInstance && typeof window !== 'undefined' && typeof window.Hands !== 'undefined') {
+          this.handsInstance = new window.Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`,
+          });
+          this.handsInstance.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.48,
+            minTrackingConfidence: 0.45,
+          });
+          this.handsInstance.onResults(this.onMediaPipeResults.bind(this));
+          if (typeof this.handsInstance.initialize === 'function') {
+            this.handsInstance.initialize().catch(() => {});
+          }
+        }
+      })
+      .catch((e) => console.warn('Preload Hands error:', e));
+  }
+
   async startWebcamTracking() {
     if (this.isTracking) return true;
     if (this.startPromise) return this.startPromise;
 
     this.isStarting = true;
+    this.hasReceivedFirstFrame = false;
     this.lastError = null;
     this.onStatusChange({ status: 'initializing', message: 'Starting webcam...' });
 
@@ -723,11 +815,19 @@ export class HandTracker {
       }
 
       if (this.isTracking) {
-        this.frameAnimId = requestAnimationFrame(processFrame);
+        if (this.videoElement && 'requestVideoFrameCallback' in this.videoElement) {
+          this.frameCallbackId = this.videoElement.requestVideoFrameCallback(() => processFrame());
+        } else {
+          this.frameAnimId = requestAnimationFrame(processFrame);
+        }
       }
     };
 
-    this.frameAnimId = requestAnimationFrame(processFrame);
+    if (this.videoElement && 'requestVideoFrameCallback' in this.videoElement) {
+      this.frameCallbackId = this.videoElement.requestVideoFrameCallback(() => processFrame());
+    } else {
+      this.frameAnimId = requestAnimationFrame(processFrame);
+    }
   }
 
   stopProcessingLoop() {
@@ -780,19 +880,51 @@ export class HandTracker {
 
     this.controlMode = 'mouse';
     this.handDetected = false;
+    this.snapNextTransform = true;
     this.onStatusChange({ status: 'stopped', message: 'Mouse Controls Active' });
   }
 
   /**
-   * Detects the Calibration Hand Sign (🤟):
-   * - Thumb: EXTENDED outward from palm
-   * - Index finger: EXTENDED
-   * - Pinky finger: EXTENDED
-   * - Middle finger: CURLED / FOLDED into palm
-   * - Ring finger: CURLED / FOLDED into palm
+   * Detects an open hand / flat palm facing camera (🖐️):
+   * All fingers extended outward away from palm and wrist
+   */
+  isOpenHandGesture(landmarks) {
+    if (!landmarks || landmarks.length < 21) return false;
+    const dist = (i, j) => {
+      const p1 = landmarks[i];
+      const p2 = landmarks[j];
+      return Math.hypot(p1.x - p2.x, p1.y - p2.y, (p1.z || 0) - (p2.z || 0));
+    };
+
+    const wrist = 0;
+    const fingerPairs = [
+      { tip: 8, pip: 6, mcp: 5 },
+      { tip: 12, pip: 10, mcp: 9 },
+      { tip: 16, pip: 14, mcp: 13 },
+      { tip: 20, pip: 18, mcp: 17 },
+    ];
+
+    let extendedCount = 0;
+    for (const f of fingerPairs) {
+      const dWrist = dist(f.tip, wrist);
+      const dPip = dist(f.pip, wrist);
+      const dMcp = dist(f.tip, f.mcp);
+      const dPipMcp = dist(f.pip, f.mcp);
+      if (dWrist > dPip * 1.02 && dMcp > dPipMcp * 0.95) {
+        extendedCount++;
+      }
+    }
+
+    const thumbExtended = dist(4, 9) > dist(0, 9) * 0.38;
+    return extendedCount >= 3 && thumbExtended;
+  }
+
+  /**
+   * Detects calibration-eligible gesture:
+   * Supports either Spider-Man sign (🤟) or Open Palm (🖐️)
    */
   isCalibrationGesture(landmarks) {
-    return this.isSpidermanSign(landmarks);
+    return this.isSpidermanSign(landmarks) || this.isOpenHandGesture(landmarks);
   }
 
   /**
@@ -882,6 +1014,7 @@ export class HandTracker {
 
     if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
       this.handDetected = true;
+      this.hasReceivedFirstFrame = true;
       const now = performance.now();
       const dt = this.lastResultsTimestamp ? Math.min(0.1, (now - this.lastResultsTimestamp) / 1000) : 0.033;
       this.lastResultsTimestamp = now;
@@ -908,7 +1041,14 @@ export class HandTracker {
       // Hand scale in pixels (depth)
       const dx = wrist.x - middleKnuckle.x;
       const dy = wrist.y - middleKnuckle.y;
-      const userDepth = Math.sqrt(dx * dx + dy * dy);
+      const palmHeight = Math.sqrt(dx * dx + dy * dy);
+      const palmWidth = Math.hypot(landmarks[5].x - landmarks[17].x, landmarks[5].y - landmarks[17].y);
+      const userDepth = palmWidth > 0.03 ? palmWidth * 0.70 + palmHeight * 0.30 : palmHeight;
+
+      // Filter raw sensor inputs with OneEuroFilter using sensor sampling dt (~0.033s)
+      const filteredUserX = this.xFilter.filter(userX, dt);
+      const filteredUserY = this.yFilter.filter(userY, dt);
+      const filteredDepth = this.zFilter.filter(userDepth, dt);
 
       // Y-Axis Yaw Angle: compare Z-depth between index knuckle (5) and pinky knuckle (17)
       // combined with horizontal palm orientation
@@ -919,24 +1059,44 @@ export class HandTracker {
         -Math.PI / 3,
         Math.PI / 3
       );
+      const filteredYaw = this.yawFilter.filter(rawYaw, dt);
 
       this.lastRawHand = { x: userX, y: userY, depth: userDepth, yaw: rawYaw };
-      this.currentDepth = userDepth;
+      this.currentDepth = filteredDepth;
 
-      // Distance zone evaluation based on normalized hand scale in camera frame
-      if (userDepth < 0.085) {
+      // Distance zone evaluation based on normalized hand scale in camera frame (generous range)
+      if (filteredDepth < 0.04) {
         this.handDistanceZone = 'too_far';
-      } else if (userDepth > 0.31) {
+      } else if (filteredDepth > 0.44) {
         this.handDistanceZone = 'too_close';
       } else {
         this.handDistanceZone = 'optimal';
       }
 
-      // Calibration Gesture (🤟) Detection & Calibration
+      // Calibration Gestures: 🤟 Spider-Man or 🖐️ Open Hand or Steady Hand
       const isCalibGesture = this.isCalibrationGesture(landmarks);
+      const isSpiderman = this.isSpidermanSign(landmarks);
+      const isOpenHand = this.isOpenHandGesture(landmarks);
+
+      this.isSpidermanActive = isSpiderman;
+      this.isOpenHandActive = isOpenHand;
       this.isCalibrationGestureActive = isCalibGesture;
-      this.isSpidermanActive = isCalibGesture;
-      const isSpiderman = isCalibGesture;
+
+      // Steady hand tracking: detects when hand is held still anywhere in camera view
+      if (this.prevHandPalm) {
+        const moveDist = Math.hypot(palmX - this.prevHandPalm.x, palmY - this.prevHandPalm.y);
+        this.handVelocity = dt > 0.001 ? moveDist / dt : 0;
+        if (this.handVelocity < 0.28) {
+          this.handSteadyTimer += dt;
+          if (this.handSteadyTimer >= 0.15) {
+            this.isHandSteady = true;
+          }
+        } else {
+          this.handSteadyTimer = Math.max(0, this.handSteadyTimer - dt * 2.0);
+          this.isHandSteady = false;
+        }
+      }
+      this.prevHandPalm = { x: palmX, y: palmY };
 
       if (this.gestureCalibratedFlashTimer > 0) {
         this.gestureCalibratedFlashTimer = Math.max(0, this.gestureCalibratedFlashTimer - dt);
@@ -979,49 +1139,99 @@ export class HandTracker {
       }
 
       // Calculate relative displacement from neutral reference
-      let deltaX = (userX - this.neutralHand.x) * this.settings.sensitivityX;
+      const rawDiffX = filteredUserX - this.neutralHand.x;
+      const rawDeltaY = (filteredUserY - this.neutralHand.y);
+      const rawDeltaDepth = ((filteredDepth - this.neutralHand.depth) / Math.max(0.04, this.neutralHand.depth));
+
+      let deltaX;
+      if (this.customReach && this.customReach.left && this.customReach.right) {
+        // Dynamic reach scaling calibrated to player's comfortable extent
+        if (rawDiffX >= 0) {
+          deltaX = rawDiffX / Math.max(0.04, this.customReach.right);
+        } else {
+          deltaX = rawDiffX / Math.max(0.04, Math.abs(this.customReach.left));
+        }
+      } else {
+        deltaX = rawDiffX * this.settings.sensitivityX;
+      }
+
       if (this.invertX) {
         deltaX = -deltaX;
       }
-      const deltaY = (userY - this.neutralHand.y) * this.settings.sensitivityY;
-      const deltaDepth = ((userDepth - this.neutralHand.depth) / Math.max(0.04, this.neutralHand.depth)) * (this.settings.sensitivityZ || 2.0);
+      const deltaY = rawDeltaY * this.settings.sensitivityY;
+      const deltaDepth = rawDeltaDepth * (this.settings.sensitivityZ || 2.0);
 
-      // Fast lateral reach dynamic boost:
-      // When reaching fast laterally, extend reach projection so fast reaches easily reach farther than the right/left table edges
-      const rawSpeedX = dt > 0.001 ? Math.abs(userX - (this.prevRawX !== null ? this.prevRawX : this.neutralHand.x)) / dt : 0;
-      this.prevRawX = userX;
-      const fastReachBoost = THREE.MathUtils.clamp(rawSpeedX * 0.22, 0, 0.45);
       const isHockey = this.gameMode === 'hockey';
-      const reachScale = isHockey
-        ? 0.52 * (1.0 + fastReachBoost)
-        : (TABLE_WIDTH * 0.90) * (1.0 + fastReachBoost);
-
-      // Forward/Back movement (natural physical depth + forward reach):
-      // Moving physical hand FORWARD toward camera (deltaDepth > 0) OR forward/up (deltaY > 0) moves forward (+Z for P1)
-      // Pulling hand BACKWARD away from camera (deltaDepth < 0) OR backward/down (deltaY < 0) pulls backward (-Z for P1)
-      const forwardMotion = deltaDepth * 1.45 + deltaY * 0.85;
-
       const limits = this.playerRole === 'host' ? this.courtLimits.p1 : this.courtLimits.p2;
 
-      // Horizontal court coordinate: moving physical hand right maps to screen right (-deltaX for host)
+      // Lateral court coordinate:
+      // In Air Hockey: strictly linear 0.50 scale across 1.10m table (no speed-dependent warping)
+      // In Table Tennis: base scale (TABLE_WIDTH * 0.90) with smoothed reach boost for lunging at wide shots
+      let reachScale;
+      if (this.customReach && this.customReach.left && this.customReach.right) {
+        // Direct span from center to lateral court boundary
+        reachScale = (limits.maxX - limits.minX) * 0.5;
+      } else if (isHockey) {
+        reachScale = 0.50;
+      } else {
+        const rawSpeedX = dt > 0.001 ? Math.abs(userX - (this.prevRawX !== null ? this.prevRawX : this.neutralHand.x)) / dt : 0;
+        this.prevRawX = userX;
+        const targetReachBoost = THREE.MathUtils.clamp(rawSpeedX * 0.18, 0, 0.40);
+        if (this.reachBoost === undefined) this.reachBoost = 0;
+        if (targetReachBoost > this.reachBoost) {
+          this.reachBoost = targetReachBoost;
+        } else {
+          this.reachBoost += (targetReachBoost - this.reachBoost) * Math.min(1.0, 6.0 * dt);
+        }
+        reachScale = (TABLE_WIDTH * 0.90) * (1.0 + this.reachBoost);
+      }
+
       const courtX = (this.playerRole === 'client' ? deltaX : -deltaX) * reachScale;
-      const targetX = THREE.MathUtils.clamp(courtX, limits.minX, limits.maxX);
+      const baseTargetX = THREE.MathUtils.clamp(courtX, limits.minX, limits.maxX);
+
+      // Forward/Backward motion
+      const unscaledForward = isHockey
+        ? deltaDepth * 0.55 + deltaY * 0.20
+        : deltaDepth * 0.70 + deltaY * 0.25;
+
+      let forwardMotion;
+      if (this.customReach && this.customReach.forward && this.customReach.backward) {
+        if (isHockey) {
+          if (unscaledForward >= 0) {
+            forwardMotion = (unscaledForward / Math.max(0.04, this.customReach.forward)) * 0.88;
+          } else {
+            forwardMotion = (unscaledForward / Math.max(0.04, Math.abs(this.customReach.backward))) * 0.16;
+          }
+        } else {
+          if (unscaledForward >= 0) {
+            forwardMotion = (unscaledForward / Math.max(0.04, this.customReach.forward)) * 0.55;
+          } else {
+            forwardMotion = (unscaledForward / Math.max(0.04, Math.abs(this.customReach.backward))) * 0.55;
+          }
+        }
+      } else if (isHockey) {
+        forwardMotion = unscaledForward >= 0 ? unscaledForward * 1.45 : unscaledForward * 0.40;
+      } else {
+        forwardMotion = unscaledForward;
+      }
 
       // Map Forward/Backward movement to Z-Axis:
-      let targetZ;
+      let baseTargetZ;
       if (isHockey) {
-        // Air hockey forward reach: striker can go all the way up to the midline
-        const baseZ = this.playerRole === 'client' ? 0.58 : -0.58;
+        // Air hockey starts centered inside goal crease semi-circle (±0.88m) with smooth reach to midline
+        const baseZ = this.playerRole === 'client' ? 0.88 : -0.88;
         if (this.playerRole === 'host') {
-          targetZ = THREE.MathUtils.clamp(baseZ + forwardMotion * 1.35, limits.minZ, limits.maxZ);
+          baseTargetZ = THREE.MathUtils.clamp(baseZ + forwardMotion, limits.minZ, limits.maxZ);
         } else {
-          targetZ = THREE.MathUtils.clamp(baseZ - forwardMotion * 1.35, limits.minZ, limits.maxZ);
+          baseTargetZ = THREE.MathUtils.clamp(baseZ - forwardMotion, limits.minZ, limits.maxZ);
         }
       } else {
+        // Table tennis: forward motion steps into ball; retreating pulls back behind table endline
+        const baseZ = this.playerRole === 'client' ? 1.15 : -1.15;
         if (this.playerRole === 'host') {
-          targetZ = THREE.MathUtils.clamp(-1.15 + forwardMotion * 0.95, limits.minZ, limits.maxZ);
+          baseTargetZ = THREE.MathUtils.clamp(baseZ + forwardMotion * 0.85, limits.minZ, limits.maxZ);
         } else {
-          targetZ = THREE.MathUtils.clamp(1.15 - forwardMotion * 0.95, limits.minZ, limits.maxZ);
+          baseTargetZ = THREE.MathUtils.clamp(baseZ - forwardMotion * 0.85, limits.minZ, limits.maxZ);
         }
       }
 
@@ -1031,27 +1241,63 @@ export class HandTracker {
         : THREE.MathUtils.clamp(
             (this.activeBallHeight !== null
               ? THREE.MathUtils.clamp(this.activeBallHeight - 0.082, limits.minY, limits.maxY)
-              : (TABLE_HEIGHT + 0.12)) + deltaY * 0.25,
+              : (TABLE_HEIGHT + 0.14)) + deltaY * 0.28,
             limits.minY,
             limits.maxY
           );
 
+      // Ratio-scaled world velocity & acceleration + near-zero-latency kinematic lead
+      let targetX = baseTargetX;
+      let targetZ = baseTargetZ;
+      if (this._prevMappedWorldPos && dt > 0.001) {
+        const vx = (baseTargetX - this._prevMappedWorldPos.x) / dt;
+        const vy = (targetY - this._prevMappedWorldPos.y) / dt;
+        const vz = (baseTargetZ - this._prevMappedWorldPos.z) / dt;
+        this.measuredHandVelocity.set(vx, vy, vz);
+
+        const ax = THREE.MathUtils.clamp((vx - this._prevMappedWorldVel.x) / dt, -45, 45);
+        const ay = THREE.MathUtils.clamp((vy - this._prevMappedWorldVel.y) / dt, -45, 45);
+        const az = THREE.MathUtils.clamp((vz - this._prevMappedWorldVel.z) / dt, -45, 45);
+        this.measuredHandAcceleration.set(ax, ay, az);
+        this._prevMappedWorldVel.copy(this.measuredHandVelocity);
+
+        // Apply 14ms kinematic lead when hand is actively moving to cancel camera pipeline latency
+        const speedXZ = Math.hypot(vx, vz);
+        if (speedXZ > 0.35) {
+          const leadTau = 0.014;
+          const leadX = THREE.MathUtils.clamp(vx * leadTau + 0.5 * ax * leadTau * leadTau, -0.09, 0.09);
+          const leadZ = THREE.MathUtils.clamp(vz * leadTau + 0.5 * az * leadTau * leadTau, -0.09, 0.09);
+          targetX = THREE.MathUtils.clamp(baseTargetX + leadX, limits.minX, limits.maxX);
+          targetZ = THREE.MathUtils.clamp(baseTargetZ + leadZ, limits.minZ, limits.maxZ);
+        }
+      } else {
+        this._prevMappedWorldPos = new THREE.Vector3(baseTargetX, targetY, baseTargetZ);
+        this.measuredHandVelocity.set(0, 0, 0);
+        this.measuredHandAcceleration.set(0, 0, 0);
+        this._prevMappedWorldVel.set(0, 0, 0);
+      }
+      this._prevMappedWorldPos.set(baseTargetX, targetY, baseTargetZ);
+
       this.targetPosition.set(targetX, targetY, targetZ);
 
-      // Filter relative yaw angle around Y-axis using OneEuroFilter
-      const deltaYaw = this.yawFilter.filter(rawYaw - this.neutralHand.yaw, 0.016);
-      this.currentYaw = -deltaYaw;
-
-      // Wrist pitch (tilt forward/back)
-      const pitchAngle = (wrist.y - middleKnuckle.y) * 0.45;
-
-      // Apply Y-axis yaw rotation to paddle/striker
-      const targetEuler = new THREE.Euler(
-        pitchAngle * 0.2,
-        (this.playerRole === 'client' ? Math.PI : 0) - deltaYaw,
-        0
-      );
-      this.targetQuaternion.setFromEuler(targetEuler);
+      // Orientation (Euler & Quaternion):
+      const deltaYaw = filteredYaw - this.neutralHand.yaw;
+      if (isHockey) {
+        // Air hockey striker rests flat on the table (pitch=0, roll=0)
+        this.currentYaw = 0;
+        const targetEuler = new THREE.Euler(0, this.playerRole === 'client' ? Math.PI : 0, 0);
+        this.targetQuaternion.setFromEuler(targetEuler);
+      } else {
+        // Table tennis paddle tilts and yaws
+        this.currentYaw = -deltaYaw;
+        const pitchAngle = (landmarks[0].y - landmarks[9].y) * 0.35;
+        const targetEuler = new THREE.Euler(
+          pitchAngle * 0.15,
+          (this.playerRole === 'client' ? Math.PI : 0) - deltaYaw,
+          0
+        );
+        this.targetQuaternion.setFromEuler(targetEuler);
+      }
 
       // Open-Hand vs. Closed-Hand Gesture Detection:
       // Measure average distance from fingertips (8, 12, 16, 20) to wrist (0), normalized by userDepth
@@ -1088,6 +1334,10 @@ export class HandTracker {
         this.latestLandmarks = null;
         this.isCalibrationGestureActive = false;
         this.isSpidermanActive = false;
+        this.isOpenHandActive = false;
+        this.isHandSteady = false;
+        this.handSteadyTimer = 0;
+        this.prevHandPalm = null;
         this.spidermanGestureTimer = 0;
         this.spidermanGestureProgress = 0;
       }
@@ -1101,29 +1351,33 @@ export class HandTracker {
   drawHandSkeleton(ctx, landmarks, w, h, isSpiderman = false) {
     if (!landmarks || landmarks.length < 21) return;
     ctx.save();
-    const refX = (1.0 - this.neutralHand.x) * w;
-    const refY = (1.0 - this.neutralHand.y) * h;
 
-    ctx.strokeStyle = 'rgba(212, 160, 60, 0.35)';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
+    // Only render calibrated center crosshair AFTER neutral center is locked
+    if (this.isCalibrated) {
+      const refX = (1.0 - this.neutralHand.x) * w;
+      const refY = (1.0 - this.neutralHand.y) * h;
 
-    ctx.beginPath();
-    ctx.moveTo(refX, 0);
-    ctx.lineTo(refX, h);
-    ctx.stroke();
+      ctx.strokeStyle = 'rgba(212, 160, 60, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
 
-    ctx.beginPath();
-    ctx.moveTo(0, refY);
-    ctx.lineTo(w, refY);
-    ctx.stroke();
-    ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(refX, 0);
+      ctx.lineTo(refX, h);
+      ctx.stroke();
 
-    ctx.strokeStyle = this.isCalibrated ? '#e8b84e' : '#d4a03c';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(refX, refY, 20, 0, Math.PI * 2);
-    ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, refY);
+      ctx.lineTo(w, refY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.strokeStyle = '#e8b84e';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(refX, refY, 14, 0, Math.PI * 2);
+      ctx.stroke();
+    }
 
     // Dark luxury metallic amber theme when gesture is charging or active
     if (isSpiderman || this.spidermanGestureProgress > 0) {
@@ -1242,20 +1496,38 @@ export class HandTracker {
       this.targetQuaternion.setFromEuler(mouseEuler);
     }
 
-    this.previousPosition.copy(this.currentPosition);
+    if (this.snapNextTransform) {
+      this.currentPosition.copy(this.targetPosition);
+      this.previousPosition.copy(this.targetPosition);
+      this.currentQuaternion.copy(this.targetQuaternion);
+      this.velocity.set(0, 0, 0);
+      this.snapNextTransform = false;
+    } else {
+      this.previousPosition.copy(this.currentPosition);
 
-    // Apply 1D One Euro Filters to position (x, y, z)
-    const filteredX = this.xFilter.filter(this.targetPosition.x, dt);
-    const filteredY = this.yFilter.filter(this.targetPosition.y, dt);
-    const filteredZ = this.zFilter.filter(this.targetPosition.z, dt);
+      // Continuous exponential smoothing: bridges camera updates to silky 60/120 FPS display
+      // Velocity-adaptive boost: scales smoothing dynamically by ratio-scaled hand speed & acceleration
+      const distToTarget = this.currentPosition.distanceTo(this.targetPosition);
+      const handSpeed = isHandActive ? this.measuredHandVelocity.length() : this.velocity.length();
+      const velocityBoost = Math.min(5.0, 1.2 + distToTarget * 14.0 + handSpeed * 0.9);
+      const effectiveSmoothSpeed = this.settings.smoothSpeed * velocityBoost;
+      const smoothFactor = 1.0 - Math.exp(-effectiveSmoothSpeed * dt);
+      if (smoothFactor > 0.96) {
+        this.currentPosition.copy(this.targetPosition);
+      } else {
+        this.currentPosition.lerp(this.targetPosition, smoothFactor);
+      }
 
-    this.currentPosition.set(filteredX, filteredY, filteredZ);
+      if (dt > 0.0001) {
+        const instantVel = new THREE.Vector3().subVectors(this.currentPosition, this.previousPosition).divideScalar(dt);
+        if (isHandActive && this.measuredHandVelocity.lengthSq() > instantVel.lengthSq()) {
+          instantVel.lerp(this.measuredHandVelocity, 0.5);
+        }
+        this.velocity.lerp(instantVel, Math.min(1.0, 45.0 * dt));
+      }
 
-    if (dt > 0.0001) {
-      this.velocity.subVectors(this.currentPosition, this.previousPosition).divideScalar(dt);
+      this.currentQuaternion.slerp(this.targetQuaternion, Math.min(1.0, 40.0 * dt));
     }
-
-    this.currentQuaternion.slerp(this.targetQuaternion, Math.min(1.0, 22.0 * dt));
 
     return {
       position: this.currentPosition,

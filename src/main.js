@@ -69,6 +69,11 @@ class TableTennisApp {
           this.stateController.onPartyLeft();
         }
       },
+      onRoomIdUpdated: (newRoomId) => {
+        if (this.stateController && this.stateController.partyRoomCodeVal) {
+          this.stateController.partyRoomCodeVal.textContent = newRoomId;
+        }
+      },
     });
 
     // 4. Initialize MediaPipe Hand Tracker (Decoupled boot pipeline: does NOT auto-boot straight into gameplay)
@@ -82,6 +87,11 @@ class TableTennisApp {
         this.triggerFullCalibration(true);
       },
     });
+
+    // Preload & warm up MediaPipe vision model in the background immediately
+    if (typeof this.tracker.preload === 'function') {
+      this.tracker.preload();
+    }
 
     // 4b. Initialize Face Tracker for VR Parallax Perspective
     this.faceTracker = new FaceTracker({
@@ -351,11 +361,12 @@ class TableTennisApp {
 
     switch (action) {
       case CONTROL_ACTIONS.PARTY_JOINED: {
-        // Host receives that client has joined the party
+        // Host receives that client has joined the party (idempotent reply if retried)
+        const wasReady = this.multiplayer.isPartyReady;
         this.multiplayer.isPartyReady = true;
         const discCode = this.gameMode === 'tennis' ? 1.0 : 2.0;
         this.multiplayer.sendControl(CONTROL_ACTIONS.PARTY_ACK, discCode);
-        if (this.stateController) {
+        if (!wasReady && this.stateController) {
           this.stateController.onPartyPlayerLoaded('host');
         }
         break;
@@ -363,13 +374,14 @@ class TableTennisApp {
 
       case CONTROL_ACTIONS.PARTY_ACK: {
         // Client receives acknowledgment and active discipline from host
+        const wasReady = this.multiplayer.isPartyReady;
         this.multiplayer.isPartyReady = true;
         if (param1 === 1.0 && this.gameMode !== 'tennis') {
           this.setGameMode('tennis');
         } else if (param1 === 2.0 && this.gameMode !== 'hockey') {
           this.setGameMode('hockey');
         }
-        if (this.stateController) {
+        if (!wasReady && this.stateController) {
           this.stateController.onPartyPlayerLoaded('client');
         }
         break;
@@ -389,13 +401,52 @@ class TableTennisApp {
       }
 
       case CONTROL_ACTIONS.START_MATCH: {
-        // Client launches match simultaneously with host
+        // Client launches match simultaneously with host (deduped against safety resend burst)
+        const now = performance.now();
+        if (this._lastRemoteStartAt && now - this._lastRemoteStartAt < 500) {
+          break;
+        }
+        this._lastRemoteStartAt = now;
+
         const disc = param1 === 1.0 ? 'tennis' : 'hockey';
         if (this.gameMode !== disc) {
           this.setGameMode(disc);
         }
         if (this.stateController) {
+          if (typeof this.stateController.resetMatchReadyState === 'function') {
+            this.stateController.resetMatchReadyState();
+          }
           this.stateController.startMatchAsClient();
+        }
+        break;
+      }
+
+      case CONTROL_ACTIONS.CALIB_STEP_DONE: {
+        const stepNum = Math.round(param1) || 1;
+        if (this.stateController) {
+          this.stateController.onRemoteCalibrationStepDone(stepNum);
+        }
+        break;
+      }
+
+      case CONTROL_ACTIONS.CALIB_STEP_ADVANCE: {
+        const nextStep = Math.round(param1) || 2;
+        if (this.stateController) {
+          this.stateController.onRemoteCalibrationAdvance(nextStep);
+        }
+        break;
+      }
+
+      case CONTROL_ACTIONS.MATCH_CLICK_READY: {
+        if (this.stateController && typeof this.stateController.onRemoteMatchClickReady === 'function') {
+          this.stateController.onRemoteMatchClickReady();
+        }
+        break;
+      }
+
+      case CONTROL_ACTIONS.MATCH_BEGIN: {
+        if (this.stateController && typeof this.stateController.onRemoteMatchBegin === 'function') {
+          this.stateController.onRemoteMatchBegin();
         }
         break;
       }
@@ -417,6 +468,10 @@ class TableTennisApp {
       return;
     }
 
+    if (this.stateController && typeof this.stateController.resetMatchReadyState === 'function') {
+      this.stateController.resetMatchReadyState();
+    }
+
     const discCode = this.gameMode === 'tennis' ? 1.0 : 2.0;
 
     // Send START_MATCH control signal burst to client for zero drop rate
@@ -433,6 +488,24 @@ class TableTennisApp {
         this.stateController.startMatch();
       });
     }
+  }
+
+  restartOnlineRematch() {
+    if (!this.multiplayer?.isConnected) return false;
+    if (this.multiplayer.role === 'host') {
+      if (this.stateController && typeof this.stateController.resetMatchReadyState === 'function') {
+        this.stateController.resetMatchReadyState();
+      }
+      const discCode = this.gameMode === 'tennis' ? 1.0 : 2.0;
+      this.multiplayer.sendControl(CONTROL_ACTIONS.START_MATCH, discCode);
+      setTimeout(() => {
+        if (this.multiplayer.isConnected) {
+          this.multiplayer.sendControl(CONTROL_ACTIONS.START_MATCH, discCode);
+        }
+      }, 45);
+      return true;
+    }
+    return false;
   }
 
   checkUrlParams() {
@@ -473,6 +546,9 @@ class TableTennisApp {
     const statusHint = document.getElementById('online-status-hint');
     if (statusHint) {
       statusHint.textContent = message;
+    }
+    if (status === 'error' && this.stateController && this.stateController.partyInfoBanner && !this.multiplayer?.isPartyReady) {
+      this.stateController.partyInfoBanner.textContent = message;
     }
   }
 
@@ -546,8 +622,12 @@ class TableTennisApp {
       return;
     }
 
-    // 4. Paused state: 3D physics paused
-    if (appState === APP_STATES.PAUSED) {
+    // 4. Paused state or Arena Ready Gate: 3D physics paused while scene renders
+    if (appState === APP_STATES.PAUSED || appState === APP_STATES.READY_WAIT) {
+      if (appState === APP_STATES.READY_WAIT) {
+        this.renderPIPCanvas();
+        this.scene.update(deltaTime);
+      }
       this.scene.render();
       return;
     }

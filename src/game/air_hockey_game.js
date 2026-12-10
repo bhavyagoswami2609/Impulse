@@ -51,26 +51,26 @@ export class AirHockeyGame {
       maxZ: this.tableHalfL - this.strikerRadius - 0.01,
     };
 
-    // Strikers State (XZ plane at table elevation)
-    this.p1Pos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, -0.65);
+    // Strikers State (XZ plane at table elevation, centered inside goal crease semi-circle)
+    this.p1Pos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, -0.88);
     this.p1PrevPos = this.p1Pos.clone();
     this.p1Vel = new THREE.Vector3();
 
-    this.p2Pos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, 0.65);
+    this.p2Pos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, 0.88);
     this.p2PrevPos = this.p2Pos.clone();
     this.p2Vel = new THREE.Vector3();
 
     // Smart CPU AI Opponent
     this.aiEnabled = true;
-    this.aiTargetPos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, 0.75);
+    this.aiTargetPos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, 0.88);
     this.aiServeTimer = 0.8;
     this.aiReactionDelay = 0;
     this.aiShotTimer = 0;
     this.aiSwingTimer = 0;
     this.difficulty = 'medium';
     this.difficultyConfigs = {
-      easy: { aiSpeed: 4.5, errorMargin: 0.08, maxReachZ: 0.45, strikePower: 0.8 },
-      medium: { aiSpeed: 7.5, errorMargin: 0.03, maxReachZ: 0.20, strikePower: 1.0 },
+      easy: { aiSpeed: 4.5, errorMargin: 0.08, maxReachZ: 0.05, strikePower: 0.8 },
+      medium: { aiSpeed: 7.5, errorMargin: 0.03, maxReachZ: 0.04, strikePower: 1.0 },
       hard: { aiSpeed: 12.0, errorMargin: 0.0, maxReachZ: 0.04, strikePower: 1.3 },
     };
 
@@ -83,9 +83,14 @@ export class AirHockeyGame {
     // Pre-allocated Float32Array network buffers (zero GC allocations during 60 FPS gameplay)
     this.syncBuffer = new Float32Array(15);
     this.clientInputBuffer = new Float32Array(6);
+    this._lastNetSendTime = 0;
+    this._lastSentState = null;
+    this._lastSentScores = [-1, -1];
+    this._lastRemoteSyncTs = -1;
+    this._lastRemoteInputTs = -1;
 
     // Remote opponent interpolation targets
-    this.remoteTargetPos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, 0.65);
+    this.remoteTargetPos = new THREE.Vector3(0, AIR_HOCKEY_TABLE_HEIGHT, 0.88);
     this.remoteTargetVel = new THREE.Vector3();
     this.hasRemoteInput = false;
 
@@ -101,15 +106,20 @@ export class AirHockeyGame {
   }
 
   setupPhysicsCallbacks() {
-    this.physics.onPuckHitWall = (point, normal, speed) => {
-      sound.playWallBounce(Math.max(1.0, speed * 0.4));
+    this.physics.onPuckHitWall = (point, normal, speed, meta = {}) => {
+      const intensity = Math.max(0.28, Math.min(1.6, speed * 0.35));
+      sound.playWallBounce(intensity, {
+        surface: meta.surface || 'side_rail',
+        z: point ? point.z : 0,
+      });
       if (this.scene && this.scene.triggerImpact) {
         this.scene.triggerImpact(new THREE.Vector3(point.x, AIR_HOCKEY_TABLE_HEIGHT + 0.005, point.z), 0x00ffcc);
       }
     };
 
     this.physics.onPuckHitStriker = (strikerId, speed, angle) => {
-      sound.playStrikerHit(Math.max(1.0, speed * 0.5));
+      const intensity = Math.max(0.32, Math.min(1.8, speed * 0.36));
+      sound.playStrikerHit(intensity);
       const strikerMesh = strikerId === 1 ? this.scene.striker1 : this.scene.striker2;
       if (strikerMesh && this.scene && this.scene.triggerImpact) {
         this.scene.triggerImpact(strikerMesh.position, strikerId === 1 ? 0x00ffff : 0xffaa00);
@@ -119,12 +129,17 @@ export class AirHockeyGame {
       if (this.state === AIR_HOCKEY_STATES.SERVE_WAIT) {
         this.state = AIR_HOCKEY_STATES.ACTIVE_PLAY;
         this.onStateChange(this.state);
-        this.onActionToast(strikerId === 1 ? 'P1 STRIKE SERVE!' : 'CPU STRIKE SERVE!');
+        const p2Label = this.multiplayer?.isConnected ? 'P2 STRIKE SERVE!' : 'CPU STRIKE SERVE!';
+        this.onActionToast(strikerId === 1 ? 'P1 STRIKE SERVE!' : p2Label);
       }
     };
 
-    this.physics.onPuckHitPost = (point) => {
-      sound.playWallBounce(1.5);
+    this.physics.onPuckHitPost = (point, speed = 2.5) => {
+      const intensity = Math.max(0.45, Math.min(1.6, speed * 0.42));
+      sound.playWallBounce(intensity, {
+        surface: 'post',
+        z: point ? point.z : 0,
+      });
       if (this.scene && this.scene.triggerImpact) {
         this.scene.triggerImpact(new THREE.Vector3(point.x, AIR_HOCKEY_TABLE_HEIGHT + 0.005, point.z), 0xffffff);
       }
@@ -189,26 +204,26 @@ export class AirHockeyGame {
     // Reset puck inside the serving player's half stationary in front of the striking player's striker
     this.physics.resetPuck(server);
 
-    const gap = 0.20; // 20cm center-to-center (~11.2cm clearance between striker and puck edges)
+    const gap = 0.18; // 18cm center-to-center (~8.8cm clearance between striker and puck edges)
     let puckX = 0;
     let puckZ = 0;
 
     if (server === 1) {
-      // In front of P1's striker (+Z direction towards midline)
+      // In front of P1's striker (+Z direction towards midline, placed towards the goal area naturally)
       puckX = THREE.MathUtils.clamp(this.p1Pos.x, -0.25, 0.25);
-      if (this.p1Pos.z > -0.55) {
-        this.p1Pos.z = -0.65;
+      if (this.p1Pos.z > -0.76) {
+        this.p1Pos.z = -0.88;
         this.p1PrevPos.copy(this.p1Pos);
       }
-      puckZ = THREE.MathUtils.clamp(this.p1Pos.z + gap, -0.55, -0.25);
+      puckZ = THREE.MathUtils.clamp(this.p1Pos.z + gap, -0.74, -0.52);
     } else {
       // In front of P2's striker (-Z direction towards midline)
       puckX = THREE.MathUtils.clamp(this.p2Pos.x, -0.25, 0.25);
-      if (this.p2Pos.z < 0.55) {
-        this.p2Pos.z = 0.65;
+      if (this.p2Pos.z < 0.76) {
+        this.p2Pos.z = 0.88;
         this.p2PrevPos.copy(this.p2Pos);
       }
-      puckZ = THREE.MathUtils.clamp(this.p2Pos.z - gap, 0.25, 0.55);
+      puckZ = THREE.MathUtils.clamp(this.p2Pos.z - gap, 0.52, 0.74);
     }
 
     this.physics.setPuckPosition(puckX, puckZ);
@@ -254,10 +269,12 @@ export class AirHockeyGame {
   restartMatch() {
     this.scores = [0, 0];
     this.server = 1;
-    this.p1Pos.set(0, AIR_HOCKEY_TABLE_HEIGHT, -0.65);
+    this._lastRemoteSyncTs = -1;
+    this._lastRemoteInputTs = -1;
+    this.p1Pos.set(0, AIR_HOCKEY_TABLE_HEIGHT, -0.88);
     this.p1PrevPos.copy(this.p1Pos);
     this.p1Vel.set(0, 0, 0);
-    this.p2Pos.set(0, AIR_HOCKEY_TABLE_HEIGHT, 0.65);
+    this.p2Pos.set(0, AIR_HOCKEY_TABLE_HEIGHT, 0.88);
     this.p2PrevPos.copy(this.p2Pos);
     this.p2Vel.set(0, 0, 0);
     this.resetPuckForServe(1);
@@ -293,12 +310,12 @@ export class AirHockeyGame {
     if (this.state === AIR_HOCKEY_STATES.SERVE_WAIT && this.server === 2) {
       this.aiServeTimer -= dt;
       if (this.aiServeTimer <= 0) {
-        // Drive forward through puck (at Z ~ 0.45m) to physically strike it
-        const strikeOffset = Math.max(this.p2Bounds.minZ, 0.25 - 0.05 * ((config.strikePower || 1.0) - 1.0));
+        // Drive forward through puck (at Z ~ 0.64m) to physically strike it
+        const strikeOffset = Math.max(this.p2Bounds.minZ, 0.35 - 0.05 * ((config.strikePower || 1.0) - 1.0));
         this.aiTargetPos.set(0, AIR_HOCKEY_TABLE_HEIGHT, strikeOffset);
       } else {
         // Line up behind puck ready to strike
-        this.aiTargetPos.set(0, AIR_HOCKEY_TABLE_HEIGHT, 0.65);
+        this.aiTargetPos.set(0, AIR_HOCKEY_TABLE_HEIGHT, 0.88);
       }
     } else if (this.state === AIR_HOCKEY_STATES.ACTIVE_PLAY) {
       // 2. Active Play Flow
@@ -309,7 +326,7 @@ export class AirHockeyGame {
         if (puckZ < 0.05 || puckVz < -0.8) {
           this.aiSwingTimer = 0;
         }
-      } else if (puckZ > -0.05) {
+      } else if (puckZ > -0.055 || (puckZ > -0.075 && puckSpeed < 0.25)) {
         // B. Puck is in CPU territory or crossing center line
         const isBehindMallet = puckZ > (this.p2Pos.z + 0.01);
         const isLateralOverlap = Math.abs(this.p2Pos.x - puckX) < (this.strikerRadius + 0.05);
@@ -357,7 +374,7 @@ export class AirHockeyGame {
       } else {
         // C. Puck is in Player 1 territory: DEFENSIVE GOAL CREASE STANCE
         const guardX = THREE.MathUtils.clamp(puckX * 0.65, -0.22, 0.22);
-        const guardZ = 0.82; // Safe distance in front of goal mouth
+        const guardZ = 0.88; // Centered inside goal crease semi-circle in front of goal mouth
         this.aiTargetPos.set(guardX, AIR_HOCKEY_TABLE_HEIGHT, guardZ);
       }
     }
@@ -463,23 +480,41 @@ export class AirHockeyGame {
 
       // 5. High-performance flat binary array multiplayer broadcast (TAG_HOCKEY_SYNC = 3.0)
       if (this.multiplayer.isConnected) {
-        this.syncBuffer[0] = 3.0; // TAG_HOCKEY_SYNC
-        this.syncBuffer[1] = puckState.position.x;
-        this.syncBuffer[2] = puckState.position.z;
-        this.syncBuffer[3] = puckState.velocity.x;
-        this.syncBuffer[4] = puckState.velocity.z;
-        this.syncBuffer[5] = puckState.spin;
-        this.syncBuffer[6] = this.p1Pos.x;
-        this.syncBuffer[7] = this.p1Pos.z;
-        this.syncBuffer[8] = this.p2Pos.x;
-        this.syncBuffer[9] = this.p2Pos.z;
-        this.syncBuffer[10] = this.scores[0];
-        this.syncBuffer[11] = this.scores[1];
-        this.syncBuffer[12] = this.server;
-        this.syncBuffer[13] = this.state === AIR_HOCKEY_STATES.SERVE_WAIT ? 0 : (this.state === AIR_HOCKEY_STATES.ACTIVE_PLAY ? 1 : 2);
-        this.syncBuffer[14] = performance.now();
+        const now = performance.now();
+        const stateChanged = this.state !== this._lastSentState ||
+          this.scores[0] !== this._lastSentScores[0] ||
+          this.scores[1] !== this._lastSentScores[1];
 
-        this.multiplayer.send(this.syncBuffer);
+        if (stateChanged || (now - this._lastNetSendTime >= 15.5)) {
+          this._lastNetSendTime = now;
+          this._lastSentState = this.state;
+          this._lastSentScores[0] = this.scores[0];
+          this._lastSentScores[1] = this.scores[1];
+
+          this.syncBuffer[0] = 3.0; // TAG_HOCKEY_SYNC
+          this.syncBuffer[1] = puckState.position.x;
+          this.syncBuffer[2] = puckState.position.z;
+          this.syncBuffer[3] = puckState.velocity.x;
+          this.syncBuffer[4] = puckState.velocity.z;
+          this.syncBuffer[5] = puckState.spin;
+          this.syncBuffer[6] = this.p1Pos.x;
+          this.syncBuffer[7] = this.p1Pos.z;
+          this.syncBuffer[8] = this.p2Pos.x;
+          this.syncBuffer[9] = this.p2Pos.z;
+          this.syncBuffer[10] = this.scores[0];
+          this.syncBuffer[11] = this.scores[1];
+          this.syncBuffer[12] = this.server;
+          this.syncBuffer[13] = this.state === AIR_HOCKEY_STATES.SERVE_WAIT ? 0 : (this.state === AIR_HOCKEY_STATES.ACTIVE_PLAY ? 1 : 2);
+          this.syncBuffer[14] = now;
+
+          if (stateChanged) {
+            this.multiplayer.send(this.syncBuffer);
+          } else if (typeof this.multiplayer.sendFast === 'function') {
+            this.multiplayer.sendFast(this.syncBuffer);
+          } else {
+            this.multiplayer.send(this.syncBuffer);
+          }
+        }
       }
     } else {
       // Client mode (P2)
@@ -494,15 +529,24 @@ export class AirHockeyGame {
           this.scene.striker2.position.copy(this.p2Pos);
         }
 
-        // High-performance flat binary array client input broadcast (TAG_HOCKEY_CLIENT_INPUT = 4.0)
-        this.clientInputBuffer[0] = 4.0; // TAG_HOCKEY_CLIENT_INPUT
-        this.clientInputBuffer[1] = clampedP2.x;
-        this.clientInputBuffer[2] = clampedP2.z;
-        this.clientInputBuffer[3] = localPaddleTransform.velocity ? localPaddleTransform.velocity.x : 0;
-        this.clientInputBuffer[4] = localPaddleTransform.velocity ? localPaddleTransform.velocity.z : 0;
-        this.clientInputBuffer[5] = performance.now();
+        const now = performance.now();
+        if (now - this._lastNetSendTime >= 15.5) {
+          this._lastNetSendTime = now;
 
-        this.multiplayer.send(this.clientInputBuffer);
+          // High-performance flat binary array client input broadcast (TAG_HOCKEY_CLIENT_INPUT = 4.0)
+          this.clientInputBuffer[0] = 4.0; // TAG_HOCKEY_CLIENT_INPUT
+          this.clientInputBuffer[1] = clampedP2.x;
+          this.clientInputBuffer[2] = clampedP2.z;
+          this.clientInputBuffer[3] = localPaddleTransform.velocity ? localPaddleTransform.velocity.x : 0;
+          this.clientInputBuffer[4] = localPaddleTransform.velocity ? localPaddleTransform.velocity.z : 0;
+          this.clientInputBuffer[5] = now;
+
+          if (typeof this.multiplayer.sendFast === 'function') {
+            this.multiplayer.sendFast(this.clientInputBuffer);
+          } else {
+            this.multiplayer.send(this.clientInputBuffer);
+          }
+        }
       }
 
       // Linear interpolation to remote opponent (P1) striker across network ticks
@@ -588,6 +632,12 @@ export class AirHockeyGame {
 
       if (tag === 3.0 && this.multiplayer.role === 'client') {
         // TAG_HOCKEY_SYNC (15 floats)
+        const senderTs = packet[14];
+        if (senderTs > 0 && this._lastRemoteSyncTs > 0 && senderTs < this._lastRemoteSyncTs && (this._lastRemoteSyncTs - senderTs) < 5000) {
+          return; // Drop out-of-order delayed frame
+        }
+        if (senderTs > 0) this._lastRemoteSyncTs = senderTs;
+
         this.clientPuckTarget.set(packet[1], AIR_HOCKEY_TABLE_HEIGHT + 0.0038, packet[2]);
         if (!this.isPredictingHit || packet[4] < 0) {
           this.predictedPuckVel.set(packet[3], 0, packet[4]);
@@ -597,15 +647,36 @@ export class AirHockeyGame {
         // Remote opponent (P1) target for linear interpolation
         this.remoteTargetPos.set(packet[6], AIR_HOCKEY_TABLE_HEIGHT, packet[7]);
 
+        const prevS0 = this.scores[0];
+        const prevS1 = this.scores[1];
+        const prevServer = this.server;
+        const prevState = this.state;
+
         this.scores = [packet[10], packet[11]];
         this.server = packet[12];
         const stateCode = packet[13];
         this.state = stateCode === 0 ? AIR_HOCKEY_STATES.SERVE_WAIT : (stateCode === 1 ? AIR_HOCKEY_STATES.ACTIVE_PLAY : AIR_HOCKEY_STATES.MATCH_OVER);
 
-        this.onScoreUpdate(this.scores);
-        this.onStateChange(this.state);
+        if (this.scores[0] !== prevS0 || this.scores[1] !== prevS1 || this.server !== prevServer) {
+          this.onScoreUpdate(this.scores);
+        }
+        if (this.state !== prevState) {
+          this.onStateChange(this.state);
+          if (this.state === AIR_HOCKEY_STATES.MATCH_OVER) {
+            this.onMatchOver({
+              winner: this.scores[0] > this.scores[1] ? 'PLAYER 1' : 'PLAYER 2',
+              scores: this.scores,
+            });
+          }
+        }
       } else if (tag === 4.0 && this.multiplayer.role === 'host') {
         // TAG_HOCKEY_CLIENT_INPUT (6 floats)
+        const senderTs = packet[5];
+        if (senderTs > 0 && this._lastRemoteInputTs > 0 && senderTs < this._lastRemoteInputTs && (this._lastRemoteInputTs - senderTs) < 5000) {
+          return; // Drop out-of-order delayed frame
+        }
+        if (senderTs > 0) this._lastRemoteInputTs = senderTs;
+
         this.remoteTargetPos.set(packet[1], AIR_HOCKEY_TABLE_HEIGHT, packet[2]);
         this.remoteTargetVel.set(packet[3], 0, packet[4]);
         this.hasRemoteInput = true;

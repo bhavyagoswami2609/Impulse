@@ -203,9 +203,9 @@ export class AirHockeyPhysics {
     this.isSleeping = false;
 
     if (serverPlayerId === 2) {
-      this.puckPos = { x: 0, z: 0.45 };
+      this.puckPos = { x: 0, z: 0.64 };
     } else {
-      this.puckPos = { x: 0, z: -0.45 };
+      this.puckPos = { x: 0, z: -0.64 };
     }
   }
 
@@ -227,7 +227,7 @@ export class AirHockeyPhysics {
     if (options.position) {
       this.puckPos = { x: options.position.x, z: options.position.z };
     } else {
-      const zOffset = serverPlayerId === 2 ? 0.45 : -0.45;
+      const zOffset = serverPlayerId === 2 ? 0.64 : -0.64;
       this.puckPos = { x: 0, z: zOffset };
     }
 
@@ -631,7 +631,8 @@ export class AirHockeyPhysics {
           };
 
           if (this.onPuckHitPost) {
-            this.onPuckHitPost(contactPt);
+            const impactSpeed = Math.hypot(this.puckVel.x, this.puckVel.z);
+            this.onPuckHitPost(contactPt, impactSpeed);
           }
         }
       }
@@ -680,7 +681,8 @@ export class AirHockeyPhysics {
             this.onPuckHitWall(
               contactPoint,
               { x: -b.qx / Math.SQRT2, z: -b.qz / Math.SQRT2 },
-              impactSpeed
+              impactSpeed,
+              { surface: 'corner' }
             );
           }
         }
@@ -721,7 +723,7 @@ export class AirHockeyPhysics {
 
         const impactSpeed = Math.hypot(this.puckVel.x, this.puckVel.z);
         if (this.onPuckHitWall) {
-          this.onPuckHitWall({ x: HALF_WIDTH, z: this.puckPos.z }, { x: -1, z: curveZ === 0 ? 0 : curveZ }, impactSpeed);
+          this.onPuckHitWall({ x: HALF_WIDTH, z: this.puckPos.z }, { x: -1, z: curveZ === 0 ? 0 : curveZ }, impactSpeed, { surface: 'side_rail' });
         }
       } else if (Math.abs(this.puckVel.x) < 0.35) {
         // Anti-stick minimum cushion restitution to prevent pinning
@@ -747,7 +749,7 @@ export class AirHockeyPhysics {
 
         const impactSpeed = Math.hypot(this.puckVel.x, this.puckVel.z);
         if (this.onPuckHitWall) {
-          this.onPuckHitWall({ x: -HALF_WIDTH, z: this.puckPos.z }, { x: 1, z: curveZ === 0 ? 0 : curveZ }, impactSpeed);
+          this.onPuckHitWall({ x: -HALF_WIDTH, z: this.puckPos.z }, { x: 1, z: curveZ === 0 ? 0 : curveZ }, impactSpeed, { surface: 'side_rail' });
         }
       } else if (Math.abs(this.puckVel.x) < 0.35) {
         // Anti-stick minimum cushion restitution to prevent pinning
@@ -767,7 +769,7 @@ export class AirHockeyPhysics {
 
         const impactSpeed = Math.hypot(this.puckVel.x, this.puckVel.z);
         if (this.onPuckHitWall) {
-          this.onPuckHitWall({ x: this.puckPos.x, z: HALF_LENGTH }, { x: 0, z: -1 }, impactSpeed);
+          this.onPuckHitWall({ x: this.puckPos.x, z: HALF_LENGTH }, { x: 0, z: -1 }, impactSpeed, { surface: 'end_rail' });
         }
       }
     }
@@ -783,7 +785,7 @@ export class AirHockeyPhysics {
 
         const impactSpeed = Math.hypot(this.puckVel.x, this.puckVel.z);
         if (this.onPuckHitWall) {
-          this.onPuckHitWall({ x: this.puckPos.x, z: -HALF_LENGTH }, { x: 0, z: 1 }, impactSpeed);
+          this.onPuckHitWall({ x: this.puckPos.x, z: -HALF_LENGTH }, { x: 0, z: 1 }, impactSpeed, { surface: 'end_rail' });
         }
       }
     }

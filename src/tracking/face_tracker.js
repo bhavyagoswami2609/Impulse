@@ -59,6 +59,7 @@ export class FaceTracker {
 
     this.enabled = options.enabled !== undefined ? options.enabled : true;
     this.invertX = options.invertX !== undefined ? options.invertX : false; // Default unmirrored as requested
+    this.aspectRatio = options.aspectRatio ?? null;
     this.isTracking = false;
     this.isStarting = false;
     this.lastDetectedTime = 0;
@@ -77,9 +78,18 @@ export class FaceTracker {
 
     // Calibrated neutral center { x, y, size } and neutral yaw
     this.neutralCenter = null;
-    this.neutralYaw = 0;
+    this.neutralYaw = null;
     this.autoCalibrateCount = 0;
+    this.autoCalibrateYawCount = 0;
     this.smoothedLandmarks = null;
+    this.lastProcessTime = null;
+    this.lastFilteredYaw = null;
+    this.lastFilteredX = null;
+    this.steadyFrames = 0;
+    this.lastDeltaYaw = 0;
+    this.lastValidRaw = null;
+    this.lastValidYaw = null;
+    this.lastValidYawTime = 0;
 
     // Parallax Sensitivity Gains & Clamps (Tuned for realistic, organic, fluid head rotation)
     this.gainX = options.gainX ?? 0.50;    // Subtle lateral parallax shift
@@ -112,6 +122,7 @@ export class FaceTracker {
     // Mouse fallback parallax when webcam is off
     this.mouseNormalized = { x: 0, y: 0 };
     this.useMouseFallback = true;
+    this.onGazeCalibrated = options.onGazeCalibrated || null;
     this.bindMouseFallback();
   }
 
@@ -143,9 +154,18 @@ export class FaceTracker {
   async enable() {
     this.enabled = true;
     this.neutralCenter = null;
+    this.neutralYaw = null;
     this.autoCalibrateCount = 0;
-    this.neutralYaw = 0;
+    this.autoCalibrateYawCount = 0;
     this.smoothedLandmarks = null;
+    this.lastProcessTime = null;
+    this.lastFilteredYaw = null;
+    this.lastFilteredX = null;
+    this.steadyFrames = 0;
+    this.lastDeltaYaw = 0;
+    this.lastValidRaw = null;
+    this.lastValidYaw = null;
+    this.lastValidYawTime = 0;
     this.filterX = new OneEuroFilter(0.40, 0.02, 1.0);
     this.filterY = new OneEuroFilter(0.40, 0.02, 1.0);
     this.filterZ = new OneEuroFilter(0.30, 0.015, 1.0);
@@ -175,6 +195,22 @@ export class FaceTracker {
     this.latestFaceBox = null;
     this.latestLandmarks = null;
     this.faceDetected = false;
+    this.smoothedLandmarks = null;
+    this.lastValidRaw = null;
+    this.lastValidYaw = null;
+    this.lastValidYawTime = 0;
+    this.neutralCenter = null;
+    this.neutralYaw = null;
+    this.autoCalibrateCount = 0;
+    this.autoCalibrateYawCount = 0;
+    this.lastProcessTime = null;
+    this.lastFilteredYaw = null;
+    this.lastFilteredX = null;
+    this.steadyFrames = 0;
+    this.lastDeltaYaw = 0;
+    this.lastValidRaw = null;
+    this.lastValidYaw = null;
+    this.lastValidYawTime = 0;
 
     if (this.onStatusChange) {
       this.onStatusChange({ enabled: false, tracking: false });
@@ -254,18 +290,27 @@ export class FaceTracker {
           isProcessing = true;
           this.lastFrameTime = now;
           try {
-            // Downscale camera input to 320x240 for fast face detection using detached DOM canvas
+            // Downscale camera input for fast face detection using detached DOM canvas
+            // Maintain exact aspect ratio to prevent squashing or distorting facial geometry
+            const vw = this.videoElement.videoWidth || 320;
+            const vh = this.videoElement.videoHeight || 240;
+            const targetW = 320;
+            const targetH = Math.max(120, Math.round(320 * (vh / vw)));
+
             if (!this.inferenceCanvas && typeof document !== 'undefined') {
               this.inferenceCanvas = document.createElement('canvas');
-              this.inferenceCanvas.width = 320;
-              this.inferenceCanvas.height = 240;
+              this.inferenceCanvas.width = targetW;
+              this.inferenceCanvas.height = targetH;
               this.inferenceCtx = this.inferenceCanvas.getContext('2d', { willReadFrequently: true });
+            } else if (this.inferenceCanvas && (this.inferenceCanvas.width !== targetW || this.inferenceCanvas.height !== targetH)) {
+              this.inferenceCanvas.width = targetW;
+              this.inferenceCanvas.height = targetH;
             }
 
             let sent = false;
             if (this.inferenceCtx && this.inferenceCanvas && !this.disableInferenceCanvas) {
               try {
-                this.inferenceCtx.drawImage(this.videoElement, 0, 0, 320, 240);
+                this.inferenceCtx.drawImage(this.videoElement, 0, 0, targetW, targetH);
                 await this.faceDetection.send({ image: this.inferenceCanvas });
                 sent = true;
               } catch (canvasErr) {
@@ -307,6 +352,52 @@ export class FaceTracker {
   }
 
   /**
+   * Helper to determine camera stream aspect ratio for isotropic projection
+   */
+  getAspectRatio() {
+    if (this.videoElement && this.videoElement.videoWidth > 0 && this.videoElement.videoHeight > 0) {
+      return this.videoElement.videoWidth / this.videoElement.videoHeight;
+    }
+    if (this.canvasElement && this.canvasElement.width > 0 && this.canvasElement.height > 0) {
+      return this.canvasElement.width / this.canvasElement.height;
+    }
+    return this.aspectRatio || 1.0;
+  }
+
+  /**
+   * Calculates head yaw angle from facial triangle landmarks in isotropic space.
+   *
+   * By transforming normalized [0, 1] landmark coordinates into an isotropic physical
+   * metric space (scaled by aspect ratio W/H), the eye-axis projection becomes mathematically
+   * invariant to head roll tilt, ensuring zero false yaw when staring straight even if the head
+   * has natural ear-to-shoulder tilt or the webcam is angled.
+   */
+  calculateRawYaw(rightEye, leftEye, nose, aspect = 1.0) {
+    const rX = rightEye.x * aspect;
+    const rY = rightEye.y;
+    const lX = leftEye.x * aspect;
+    const lY = leftEye.y;
+    const nX = nose.x * aspect;
+    const nY = nose.y;
+
+    const eyeVecX = lX - rX;
+    const eyeVecY = lY - rY;
+    const eyeDist = Math.max(0.015, Math.hypot(eyeVecX, eyeVecY));
+
+    const uX = eyeVecX / eyeDist;
+    const uY = eyeVecY / eyeDist;
+
+    const midEyeX = (rX + lX) / 2;
+    const midEyeY = (rY + lY) / 2;
+    const noseVecX = nX - midEyeX;
+    const noseVecY = nY - midEyeY;
+
+    // Projected displacement along the eye axis
+    const projectedDisplacement = -(noseVecX * uX + noseVecY * uY);
+    return projectedDisplacement / (eyeDist * 0.52);
+  }
+
+  /**
    * Process MediaPipe FaceDetection results.
    */
   onDetectionResults(results, timestamp = null) {
@@ -336,21 +427,54 @@ export class FaceTracker {
       // Box width / eye distance represents depth (closer = larger box)
       const rawSize = box.width;
 
+      // Occlusion / Hand-in-front-of-camera glitch guard:
+      // Reject implausible single-frame jumps in face box position or scale
+      if (this.lastValidRaw && (now - this.lastValidRaw.time) < 300) {
+        const jumpX = Math.abs(rawX - this.lastValidRaw.x);
+        const jumpY = Math.abs(rawY - this.lastValidRaw.y);
+        const jumpSize = Math.abs(rawSize - this.lastValidRaw.size);
+        const maxSizeJump = Math.max(0.06, this.lastValidRaw.size * 0.40);
+        if (jumpX > 0.14 || jumpY > 0.14 || jumpSize > maxSizeJump) {
+          return;
+        }
+      }
+      if (this.neutralCenter && this.autoCalibrateCount >= 20) {
+        if (rawSize < this.neutralCenter.size * 0.40 || rawSize > this.neutralCenter.size * 2.2) {
+          return;
+        }
+      }
+      this.lastValidRaw = { x: rawX, y: rawY, size: rawSize, time: now };
+
       // Filter signals with rock-solid low-frequency cutoff
       const filteredX = this.filterX.filter(rawX, now);
       const filteredY = this.filterY.filter(rawY, now);
       const filteredSize = this.filterZ.filter(rawSize, now);
 
-      // Auto-calibrate neutral center on first few stable frames
-      if (!this.neutralCenter || this.autoCalibrateCount < 5) {
+      const dtSec = THREE.MathUtils.clamp((now - (this.lastProcessTime || now)) / 1000, 0.001, 0.1);
+      const posVel = this.lastFilteredX !== null ? Math.abs(filteredX - this.lastFilteredX) / dtSec : 0;
+      this.lastFilteredX = filteredX;
+
+      // Auto-calibrate neutral center on first stable frames
+      if (this.autoCalibrateCount < 20) {
         if (!this.neutralCenter) {
           this.neutralCenter = { x: filteredX, y: filteredY, size: filteredSize };
         } else {
-          this.neutralCenter.x = this.neutralCenter.x * 0.7 + filteredX * 0.3;
-          this.neutralCenter.y = this.neutralCenter.y * 0.7 + filteredY * 0.3;
-          this.neutralCenter.size = this.neutralCenter.size * 0.7 + filteredSize * 0.3;
+          const alpha = 0.25;
+          this.neutralCenter.x = this.neutralCenter.x * (1 - alpha) + filteredX * alpha;
+          this.neutralCenter.y = this.neutralCenter.y * (1 - alpha) + filteredY * alpha;
+          this.neutralCenter.size = this.neutralCenter.size * (1 - alpha) + filteredSize * alpha;
         }
         this.autoCalibrateCount++;
+      } else {
+        // Continuous gentle resting recentering for lateral position:
+        // If user is resting relatively steady near center, gently adapt to prevent drift
+        const rawDx = filteredX - this.neutralCenter.x;
+        const rawDy = filteredY - this.neutralCenter.y;
+        if (posVel < 0.04 && Math.abs(rawDx) < 0.06 && Math.abs(rawDy) < 0.05) {
+          const posLeak = 1.0 - Math.exp(-dtSec * 0.40);
+          this.neutralCenter.x += rawDx * posLeak;
+          this.neutralCenter.y += rawDy * posLeak;
+        }
       }
 
       // Delta relative to neutral center with smoothstep deadband
@@ -379,7 +503,7 @@ export class FaceTracker {
       this.targetOffset.set(offsetX, offsetY, offsetZ);
 
       // Head Yaw Rotation (Looking Left vs Looking Right around vertical Y-axis)
-      // Uses the rigid eye-nose facial triangle (invariant to head roll tilt & facial expressions)
+      // Uses the rigid eye-nose facial triangle in isotropic metric space
       if (landmarks && landmarks.length >= 3) {
         const rightEye = landmarks[0];
         const leftEye = landmarks[1];
@@ -402,42 +526,58 @@ export class FaceTracker {
           this.smoothedLandmarks.nose.y += (nose.y - this.smoothedLandmarks.nose.y) * kAlpha;
         }
 
-        const sRight = this.smoothedLandmarks.rightEye;
-        const sLeft = this.smoothedLandmarks.leftEye;
-        const sNose = this.smoothedLandmarks.nose;
-
-        // Eye vector and distance
-        const eyeVecX = sLeft.x - sRight.x;
-        const eyeVecY = sLeft.y - sRight.y;
-        const eyeDist = Math.max(0.02, Math.hypot(eyeVecX, eyeVecY));
-
-        // Unit vector along the face's own eye axis
-        const uX = eyeVecX / eyeDist;
-        const uY = eyeVecY / eyeDist;
-
-        // Nose displacement relative to midpoint between eyes
-        const midEyeX = (sRight.x + sLeft.x) / 2;
-        const midEyeY = (sRight.y + sLeft.y) / 2;
-        const noseVecX = sNose.x - midEyeX;
-        const noseVecY = sNose.y - midEyeY;
-
-        // Project nose displacement onto eye axis (completely invariant to sideways head roll tilt)
-        // When user turns head to their right, nose shifts towards camera left (noseVecX < 0)
-        // -(noseVecX * uX) > 0, producing positive yaw for looking right
-        const projectedDisplacement = -(noseVecX * uX + noseVecY * uY);
-        let rawYaw = projectedDisplacement / (eyeDist * 0.52);
+        const aspect = this.getAspectRatio();
+        let rawYaw = this.calculateRawYaw(
+          this.smoothedLandmarks.rightEye,
+          this.smoothedLandmarks.leftEye,
+          this.smoothedLandmarks.nose,
+          aspect
+        );
 
         if (this.invertX) {
           rawYaw = -rawYaw;
         }
 
+        // Reject single-frame yaw spikes caused by partial hand occlusion of eye/nose landmarks
+        if (this.lastValidYaw !== null && (now - this.lastValidYawTime) < 300 && Math.abs(rawYaw - this.lastValidYaw) > 0.45) {
+          return;
+        }
+        this.lastValidYaw = rawYaw;
+        this.lastValidYawTime = now;
+
         const filteredYaw = this.filterYaw.filter(rawYaw, now);
 
-        if (!this.neutralCenter || this.autoCalibrateCount < 5) {
-          this.neutralYaw = this.neutralYaw * 0.7 + filteredYaw * 0.3;
+        const yawVel = this.lastFilteredYaw !== null ? Math.abs(filteredYaw - this.lastFilteredYaw) / dtSec : 0;
+        this.lastFilteredYaw = filteredYaw;
+
+        if (yawVel < 0.05) {
+          this.steadyFrames = (this.steadyFrames || 0) + 1;
+        } else {
+          this.steadyFrames = 0;
         }
 
-        const deltaYaw = filteredYaw - this.neutralYaw;
+        if (this.autoCalibrateYawCount < 20) {
+          if (this.neutralYaw === null) {
+            this.neutralYaw = filteredYaw;
+          } else {
+            const alpha = 0.25;
+            this.neutralYaw = this.neutralYaw * (1 - alpha) + filteredYaw * alpha;
+          }
+          this.autoCalibrateYawCount++;
+        } else {
+          // Continuous gentle resting recentering:
+          // When head is relatively steady and close to neutral (<= 0.08 rad, ~4.5°),
+          // gently adapt neutral center towards resting pose.
+          // If the user actively turns their head (> 0.08 rad or fast movement), no adaptation occurs.
+          const currentDelta = filteredYaw - (this.neutralYaw ?? filteredYaw);
+          if (this.steadyFrames >= 4 && Math.abs(currentDelta) <= 0.08) {
+            const leakRate = 1.0 - Math.exp(-dtSec * 1.0);
+            this.neutralYaw += currentDelta * leakRate;
+          }
+        }
+        this.lastProcessTime = now;
+
+        const deltaYaw = filteredYaw - (this.neutralYaw ?? filteredYaw);
 
         // Smooth Hermite cubic deadband: zero micro-tremors when steady, smooth organic ramp when turning
         const absDelta = Math.abs(deltaYaw);
@@ -452,12 +592,14 @@ export class FaceTracker {
         }
       }
     } else {
-      // If no face detected for > 600ms, gently return to neutral
-      if (now - this.lastDetectedTime > 600) {
+      // If no face detected for > 1200ms (e.g. prolonged absence, not brief hand occlusion), gently return to neutral
+      if (now - this.lastDetectedTime > 1200) {
         this.faceDetected = false;
         this.targetOffset.set(0, 0, 0);
         this.targetYaw = 0;
         this.smoothedLandmarks = null;
+        this.lastValidRaw = null;
+        this.lastValidYaw = null;
       }
     }
   }
@@ -466,10 +608,6 @@ export class FaceTracker {
    * Locks the user's current head position as the neutral center (calibration).
    */
   setNeutralCenter() {
-    this.filterX = new OneEuroFilter(0.40, 0.02, 1.0);
-    this.filterY = new OneEuroFilter(0.40, 0.02, 1.0);
-    this.filterZ = new OneEuroFilter(0.30, 0.015, 1.0);
-    this.filterYaw = new OneEuroFilter(0.40, 0.025, 1.0);
     this.smoothedLandmarks = null;
 
     if (this.latestFaceBox) {
@@ -478,32 +616,27 @@ export class FaceTracker {
       const rawSize = this.latestFaceBox.width;
 
       this.neutralCenter = {
-        x: rawX,
-        y: rawY,
-        size: rawSize,
+        x: (this.filterX && this.filterX.prevX !== null) ? this.filterX.prevX : rawX,
+        y: (this.filterY && this.filterY.prevX !== null) ? this.filterY.prevX : rawY,
+        size: (this.filterZ && this.filterZ.prevX !== null) ? this.filterZ.prevX : rawSize,
       };
 
       if (this.latestLandmarks && this.latestLandmarks.length >= 3) {
-        const rightEye = this.latestLandmarks[0];
-        const leftEye = this.latestLandmarks[1];
-        const nose = this.latestLandmarks[2];
-        const eyeVecX = leftEye.x - rightEye.x;
-        const eyeVecY = leftEye.y - rightEye.y;
-        const eyeDist = Math.max(0.02, Math.hypot(eyeVecX, eyeVecY));
-        const uX = eyeVecX / eyeDist;
-        const uY = eyeVecY / eyeDist;
-        const midEyeX = (rightEye.x + leftEye.x) / 2;
-        const midEyeY = (rightEye.y + leftEye.y) / 2;
-        const noseVecX = nose.x - midEyeX;
-        const noseVecY = nose.y - midEyeY;
-        let rawYaw = -(noseVecX * uX + noseVecY * uY) / (eyeDist * 0.52);
+        const aspect = this.getAspectRatio();
+        let rawYaw = this.calculateRawYaw(
+          this.latestLandmarks[0],
+          this.latestLandmarks[1],
+          this.latestLandmarks[2],
+          aspect
+        );
         if (this.invertX) rawYaw = -rawYaw;
-        this.neutralYaw = rawYaw;
+        this.neutralYaw = (this.filterYaw && this.filterYaw.prevX !== null) ? this.filterYaw.prevX : rawYaw;
       } else {
-        this.neutralYaw = 0;
+        this.neutralYaw = (this.filterYaw && this.filterYaw.prevX !== null) ? this.filterYaw.prevX : 0;
       }
 
-      this.autoCalibrateCount = 10; // Lock calibration
+      this.autoCalibrateCount = 30; // Lock calibration
+      this.autoCalibrateYawCount = 30;
       this.targetOffset.set(0, 0, 0);
       this.currentOffset.set(0, 0, 0);
       this.targetYaw = 0;
@@ -512,8 +645,9 @@ export class FaceTracker {
     } else {
       // Pending calibration: zero offsets and lock the next detected frame
       this.neutralCenter = null;
-      this.neutralYaw = 0;
+      this.neutralYaw = null;
       this.autoCalibrateCount = 0;
+      this.autoCalibrateYawCount = 0;
       this.targetOffset.set(0, 0, 0);
       this.currentOffset.set(0, 0, 0);
       this.targetYaw = 0;
@@ -521,6 +655,22 @@ export class FaceTracker {
       this.mouseNormalized = { x: 0, y: 0 };
       return true;
     }
+  }
+
+  /**
+   * Calibrates gaze center when player is looking at the screen focal point.
+   * Locks current head pose (both translation and yaw orientation) so that
+   * naturally looking down at the screen table produces 0 yaw and 0 parallax offset.
+   */
+  calibrateGazeCenter() {
+    const success = this.setNeutralCenter();
+    if (this.onGazeCalibrated) {
+      this.onGazeCalibrated({
+        neutralCenter: this.neutralCenter,
+        neutralYaw: this.neutralYaw,
+      });
+    }
+    return success;
   }
 
   /**
@@ -541,7 +691,7 @@ export class FaceTracker {
       return this.currentYaw;
     }
 
-    if (this.useMouseFallback && (!this.isTracking || !this.faceDetected)) {
+    if (this.useMouseFallback && !this.isTracking) {
       // Mouse fallback: moving mouse right rotates view right (+yaw), left rotates left (-yaw)
       const mouseFactor = this.invertX ? -0.22 : 0.22;
       this.targetYaw = THREE.MathUtils.clamp(this.mouseNormalized.x * mouseFactor, -this.maxYaw, this.maxYaw);
@@ -569,7 +719,7 @@ export class FaceTracker {
       return this.currentOffset;
     }
 
-    if (this.useMouseFallback && (!this.isTracking || !this.faceDetected)) {
+    if (this.useMouseFallback && !this.isTracking) {
       // Mouse fallback: moving mouse right shifts camera right (world -X for host view)
       const mouseFactor = this.invertX ? 0.22 : -0.22;
       const mouseX = THREE.MathUtils.clamp(this.mouseNormalized.x * mouseFactor, -this.maxOffsetX, this.maxOffsetX);

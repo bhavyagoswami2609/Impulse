@@ -50,6 +50,8 @@ export class TableTennisGame {
     this.aiCurrentYaw = 0;
     this.aiShotTargetX = -0.38;
     this.aiReactionTimer = 0;
+    this.aiRushesVolley = false;
+    this.aiShotRallyEvaluated = -1;
     this.difficulty = 'medium';
     this.difficultyConfigs = {
       easy: {
@@ -61,6 +63,7 @@ export class TableTennisGame {
         interceptRise: 1.34,
         servePace: 2.30,
         returnPower: 0.86,
+        volleyRisk: 0.28,
       },
       medium: {
         aiSpeed: 12.0,
@@ -71,6 +74,7 @@ export class TableTennisGame {
         interceptRise: 1.28,
         servePace: 2.75,
         returnPower: 1.0,
+        volleyRisk: 0.14,
       },
       hard: {
         aiSpeed: 16.5,
@@ -81,6 +85,7 @@ export class TableTennisGame {
         interceptRise: 1.22,
         servePace: 3.15,
         returnPower: 1.15,
+        volleyRisk: 0.04,
       },
     };
 
@@ -91,6 +96,11 @@ export class TableTennisGame {
     // Pre-allocated Float32Array network buffers (eliminates JSON serialization & GC pauses)
     this.syncBuffer = new Float32Array(22);
     this.clientInputBuffer = new Float32Array(13);
+    this._lastNetSendTime = 0;
+    this._lastSentState = null;
+    this._lastSentScores = [-1, -1];
+    this._lastRemoteSyncTs = -1;
+    this._lastRemoteInputTs = -1;
 
     // Remote opponent interpolation targets across incoming network ticks
     this.remoteTargetPos = new THREE.Vector3(0, 0.95, 1.45);
@@ -345,6 +355,16 @@ export class TableTennisGame {
       //  No Volleys: You cannot hit the ball in mid-air before it bounces on your side. Doing so immediately awards the point to your opponent."
       const receiverBounces = this.server === 1 ? this.bouncesP2 : this.bouncesP1;
       if (receiverBounces === 0) {
+        const ballPos = this.physics && this.physics.ballBody ? this.physics.ballBody.position : null;
+        const tableHalfL = TABLE_LENGTH / 2;
+        const isPastEndline = player === 1 ? (ballPos && ballPos.z < -tableHalfL) : (ballPos && ballPos.z > tableHalfL);
+
+        if (isPastEndline) {
+          // Server served long past the table endline without bouncing on receiver's side
+          this.awardPoint(player, 'SERVICE FAULT - OUT');
+          return;
+        }
+
         this.awardPoint(this.server, 'ILLEGAL VOLLEY');
         return;
       }
@@ -367,6 +387,18 @@ export class TableTennisGame {
       if (this.lastHitter !== player) {
         const defenderBounces = player === 1 ? this.bouncesP1 : this.bouncesP2;
         if (defenderBounces === 0) {
+          // ITTF 2.5.8 & 2.10.1.5: Volley / obstruction only applies when the ball is ABOVE or travelling towards the playing surface.
+          // If the player steps back behind the table endline and the ball crosses without bouncing, the ball is OUT (opponent's error).
+          const ballPos = this.physics && this.physics.ballBody ? this.physics.ballBody.position : null;
+          const tableHalfL = TABLE_LENGTH / 2;
+          const isPastEndline = player === 1 ? (ballPos && ballPos.z < -tableHalfL) : (ballPos && ballPos.z > tableHalfL);
+
+          if (isPastEndline) {
+            // Opponent hit the ball long past the table endline without bouncing. Defender wins the point!
+            this.awardPoint(player, 'BALL OUT (LONG)');
+            return;
+          }
+
           const opponent = player === 1 ? 2 : 1;
           this.awardPoint(opponent, 'ILLEGAL VOLLEY');
           return;
@@ -643,6 +675,8 @@ export class TableTennisGame {
     this.bouncesP2 = 0;
     this.rallyLength = 0;
     this.aiServeTimer = 0.65;
+    this.aiRushesVolley = false;
+    this.aiShotRallyEvaluated = -1;
 
     const padPos = this.server === 1 ? this.scene.paddle1.position : this.scene.paddle2.position;
     this.physics.holdBallForServe(this.server, padPos);
@@ -662,6 +696,8 @@ export class TableTennisGame {
     this.isDeuce = false;
     this.smashEnergy = [0, 0];
     this.isHyperSmashActive = [false, false];
+    this._lastRemoteSyncTs = -1;
+    this._lastRemoteInputTs = -1;
     this.resetRally(this.server);
     this.onScoreUpdate(this.scores);
     this.onActionToast('NEW MATCH STARTED');
@@ -698,8 +734,18 @@ export class TableTennisGame {
         this.aiReactionTimer -= dt;
       }
 
-      // Step forward to meet the ball cleanly on the rise (only step forward after ball bounces to prevent illegal volleys)
-      const minZ = this.bouncesP2 >= 1 ? 0.75 : 1.28;
+      // Check if CPU misjudges bounce on aggressive shots or due to difficulty-based volley risk
+      if (this.aiShotRallyEvaluated !== this.rallyLength) {
+        this.aiShotRallyEvaluated = this.rallyLength;
+        const isFastDrive = ballVel.z > 2.8;
+        const baseRisk = config.volleyRisk || 0.12;
+        const dynamicRisk = isFastDrive ? baseRisk * 1.5 : baseRisk;
+        this.aiRushesVolley = Math.random() < dynamicRisk;
+      }
+
+      // Step forward to meet the ball cleanly on the rise.
+      // If AI over-rushes on fast/challenging balls, allow minZ to advance over the table before the bounce (risking an illegal volley penalty!)
+      const minZ = (this.bouncesP2 >= 1 || !this.aiRushesVolley) ? (this.bouncesP2 >= 1 ? 0.75 : 1.28) : 0.85;
       const interceptZ = THREE.MathUtils.clamp(ballPos.z + 0.18, Math.max(minZ, config.interceptRise), 1.42);
       const distZ = Math.max(0.04, interceptZ - ballPos.z);
       const timeToIntercept = distZ / Math.max(1.0, ballVel.z);
@@ -781,10 +827,9 @@ export class TableTennisGame {
           localPaddleTransform.velocity
         );
 
-        // In the render loop, interpolate (lerp) the local player's paddle position toward tracking target at 60 FPS
-        const lerpFactor = Math.min(1.0, 35.0 * dt);
-        this.scene.paddle1.position.lerp(localPaddleTransform.position, lerpFactor);
-        this.scene.paddle1.quaternion.slerp(localPaddleTransform.quaternion, lerpFactor);
+        // Direct 1:1 visual sync with HandTracker's zero-latency transform (no redundant second lerp)
+        this.scene.paddle1.position.copy(localPaddleTransform.position);
+        this.scene.paddle1.quaternion.copy(localPaddleTransform.quaternion);
       }
 
       // Update Player 2 (Remote Multiplayer Client or CPU AI)
@@ -853,64 +898,91 @@ export class TableTennisGame {
 
       // High-performance flat binary array multiplayer broadcast (TAG_TT_SYNC = 1.0)
       if (this.multiplayer.isConnected) {
-        const bPos = this.physics.ballBody.position;
-        const bVel = this.physics.ballBody.velocity;
-        const p1Pos = this.scene.paddle1.position;
-        const p1Rot = this.scene.paddle1.quaternion;
+        const now = performance.now();
+        const stateChanged = this.state !== this._lastSentState ||
+          this.scores[0] !== this._lastSentScores[0] ||
+          this.scores[1] !== this._lastSentScores[1];
 
-        this.syncBuffer[0] = 1.0; // TAG_TT_SYNC
-        this.syncBuffer[1] = bPos.x;
-        this.syncBuffer[2] = bPos.y;
-        this.syncBuffer[3] = bPos.z;
-        this.syncBuffer[4] = bVel.x;
-        this.syncBuffer[5] = bVel.y;
-        this.syncBuffer[6] = bVel.z;
-        this.syncBuffer[7] = p1Pos.x;
-        this.syncBuffer[8] = p1Pos.y;
-        this.syncBuffer[9] = p1Pos.z;
-        this.syncBuffer[10] = p1Rot.x;
-        this.syncBuffer[11] = p1Rot.y;
-        this.syncBuffer[12] = p1Rot.z;
-        this.syncBuffer[13] = p1Rot.w;
-        this.syncBuffer[14] = this.scores[0];
-        this.syncBuffer[15] = this.scores[1];
-        this.syncBuffer[16] = this.server;
-        this.syncBuffer[17] = this.state === GAME_STATES.SERVE_WAIT ? 0 : (this.state === GAME_STATES.RALLY ? 1 : 2);
-        this.syncBuffer[18] = this.smashEnergy[0];
-        this.syncBuffer[19] = this.smashEnergy[1];
-        this.syncBuffer[20] = performance.now();
-        this.syncBuffer[21] = this.lastHitter;
+        if (stateChanged || (now - this._lastNetSendTime >= 15.5)) {
+          this._lastNetSendTime = now;
+          this._lastSentState = this.state;
+          this._lastSentScores[0] = this.scores[0];
+          this._lastSentScores[1] = this.scores[1];
 
-        this.multiplayer.send(this.syncBuffer);
+          const bPos = this.physics.ballBody.position;
+          const bVel = this.physics.ballBody.velocity;
+          const p1Pos = this.scene.paddle1.position;
+          const p1Rot = this.scene.paddle1.quaternion;
+
+          this.syncBuffer[0] = 1.0; // TAG_TT_SYNC
+          this.syncBuffer[1] = bPos.x;
+          this.syncBuffer[2] = bPos.y;
+          this.syncBuffer[3] = bPos.z;
+          this.syncBuffer[4] = bVel.x;
+          this.syncBuffer[5] = bVel.y;
+          this.syncBuffer[6] = bVel.z;
+          this.syncBuffer[7] = p1Pos.x;
+          this.syncBuffer[8] = p1Pos.y;
+          this.syncBuffer[9] = p1Pos.z;
+          this.syncBuffer[10] = p1Rot.x;
+          this.syncBuffer[11] = p1Rot.y;
+          this.syncBuffer[12] = p1Rot.z;
+          this.syncBuffer[13] = p1Rot.w;
+          this.syncBuffer[14] = this.scores[0];
+          this.syncBuffer[15] = this.scores[1];
+          this.syncBuffer[16] = this.server;
+          this.syncBuffer[17] = this.state === GAME_STATES.SERVE_WAIT ? 0 : (this.state === GAME_STATES.RALLY ? 1 : 2);
+          this.syncBuffer[18] = this.smashEnergy[0];
+          this.syncBuffer[19] = this.smashEnergy[1];
+          this.syncBuffer[20] = now;
+          this.syncBuffer[21] = this.lastHitter;
+
+          if (stateChanged) {
+            this.multiplayer.send(this.syncBuffer);
+          } else if (typeof this.multiplayer.sendFast === 'function') {
+            this.multiplayer.sendFast(this.syncBuffer);
+          } else {
+            this.multiplayer.send(this.syncBuffer);
+          }
+        }
       }
     } else {
       // Client mode (P2)
       if (localPaddleTransform) {
-        // In the render loop, interpolate (lerp) the local player's paddle position toward tracking target at 60 FPS
-        const lerpFactor = Math.min(1.0, 35.0 * dt);
-        this.scene.paddle2.position.lerp(localPaddleTransform.position, lerpFactor);
-        this.scene.paddle2.quaternion.slerp(localPaddleTransform.quaternion, lerpFactor);
+        // Direct 1:1 visual sync with HandTracker's zero-latency transform (no redundant second lerp)
+        this.scene.paddle2.position.copy(localPaddleTransform.position);
+        this.scene.paddle2.quaternion.copy(localPaddleTransform.quaternion);
 
-        // High-performance flat binary array client input broadcast (TAG_TT_CLIENT_INPUT = 2.0)
-        const pPos = localPaddleTransform.position;
-        const pRot = localPaddleTransform.quaternion;
-        const pVel = localPaddleTransform.velocity;
+        const now = performance.now();
+        const isImmediateAction = Boolean(localPaddleTransform.justOpenedHand);
+        if (isImmediateAction || (now - this._lastNetSendTime >= 15.5)) {
+          this._lastNetSendTime = now;
 
-        this.clientInputBuffer[0] = 2.0; // TAG_TT_CLIENT_INPUT
-        this.clientInputBuffer[1] = pPos.x;
-        this.clientInputBuffer[2] = pPos.y;
-        this.clientInputBuffer[3] = pPos.z;
-        this.clientInputBuffer[4] = pRot.x;
-        this.clientInputBuffer[5] = pRot.y;
-        this.clientInputBuffer[6] = pRot.z;
-        this.clientInputBuffer[7] = pRot.w;
-        this.clientInputBuffer[8] = pVel.x;
-        this.clientInputBuffer[9] = pVel.y;
-        this.clientInputBuffer[10] = pVel.z;
-        this.clientInputBuffer[11] = localPaddleTransform.justOpenedHand ? 2.0 : (localPaddleTransform.isHandOpen ? 1.0 : 0.0);
-        this.clientInputBuffer[12] = performance.now();
+          // High-performance flat binary array client input broadcast (TAG_TT_CLIENT_INPUT = 2.0)
+          const pPos = localPaddleTransform.position;
+          const pRot = localPaddleTransform.quaternion;
+          const pVel = localPaddleTransform.velocity;
 
-        this.multiplayer.send(this.clientInputBuffer);
+          this.clientInputBuffer[0] = 2.0; // TAG_TT_CLIENT_INPUT
+          this.clientInputBuffer[1] = pPos.x;
+          this.clientInputBuffer[2] = pPos.y;
+          this.clientInputBuffer[3] = pPos.z;
+          this.clientInputBuffer[4] = pRot.x;
+          this.clientInputBuffer[5] = pRot.y;
+          this.clientInputBuffer[6] = pRot.z;
+          this.clientInputBuffer[7] = pRot.w;
+          this.clientInputBuffer[8] = pVel.x;
+          this.clientInputBuffer[9] = pVel.y;
+          this.clientInputBuffer[10] = pVel.z;
+          this.clientInputBuffer[11] = localPaddleTransform.justOpenedHand ? 2.0 : (localPaddleTransform.isHandOpen ? 1.0 : 0.0);
+          this.clientInputBuffer[12] = now;
+
+          if (typeof this.multiplayer.sendFast === 'function') {
+            this.multiplayer.sendFast(this.clientInputBuffer);
+          } else {
+            this.multiplayer.send(this.clientInputBuffer);
+          }
+        }
       }
 
       // Linear/Spherical interpolation for remote opponent (P1) paddle across incoming network ticks
@@ -1013,6 +1085,12 @@ export class TableTennisGame {
 
       if (tag === 1.0 && this.multiplayer.role === 'client') {
         // TAG_TT_SYNC (22 floats)
+        const senderTs = packet[20];
+        if (senderTs > 0 && this._lastRemoteSyncTs > 0 && senderTs < this._lastRemoteSyncTs && (this._lastRemoteSyncTs - senderTs) < 5000) {
+          return; // Drop out-of-order delayed frame
+        }
+        if (senderTs > 0) this._lastRemoteSyncTs = senderTs;
+
         this.clientBallTarget.set(packet[1], packet[2], packet[3]);
         if (!this.isPredictingHit || packet[6] < 0) {
           this.predictedBallVel.set(packet[4], packet[5], packet[6]);
@@ -1023,16 +1101,37 @@ export class TableTennisGame {
         this.remoteTargetPos.set(packet[7], packet[8], packet[9]);
         this.remoteTargetRot.set(packet[10], packet[11], packet[12], packet[13]);
 
+        const prevS0 = this.scores[0];
+        const prevS1 = this.scores[1];
+        const prevServer = this.server;
+        const prevState = this.state;
+
         this.scores = [packet[14], packet[15]];
         this.server = packet[16];
         const stateCode = packet[17];
         this.state = stateCode === 0 ? GAME_STATES.SERVE_WAIT : (stateCode === 1 ? GAME_STATES.RALLY : GAME_STATES.MATCH_OVER);
         this.smashEnergy = [packet[18], packet[19]];
 
-        this.onScoreUpdate(this.scores);
-        this.onStateChange(this.state);
+        if (this.scores[0] !== prevS0 || this.scores[1] !== prevS1 || this.server !== prevServer) {
+          this.onScoreUpdate(this.scores);
+        }
+        if (this.state !== prevState) {
+          this.onStateChange(this.state);
+          if (this.state === GAME_STATES.MATCH_OVER) {
+            this.onMatchOver({
+              winner: this.scores[0] > this.scores[1] ? 'PLAYER 1' : 'PLAYER 2',
+              scores: this.scores,
+            });
+          }
+        }
       } else if (tag === 2.0 && this.multiplayer.role === 'host') {
         // TAG_TT_CLIENT_INPUT (13 floats)
+        const senderTs = packet[12];
+        if (senderTs > 0 && this._lastRemoteInputTs > 0 && senderTs < this._lastRemoteInputTs && (this._lastRemoteInputTs - senderTs) < 5000) {
+          return; // Drop out-of-order delayed frame
+        }
+        if (senderTs > 0) this._lastRemoteInputTs = senderTs;
+
         this.remoteTargetPos.set(packet[1], packet[2], packet[3]);
         this.remoteTargetRot.set(packet[4], packet[5], packet[6], packet[7]);
         this.remoteTargetVel.set(packet[8], packet[9], packet[10]);

@@ -3,7 +3,7 @@ import assert from 'assert';
 
 const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const DEBUG_PORT = 9222;
-const TARGET_URL = 'http://localhost:3000';
+const TARGET_URL = process.env.TARGET_URL || 'http://localhost:5173';
 
 async function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

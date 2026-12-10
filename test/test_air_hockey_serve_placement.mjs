@@ -96,8 +96,8 @@ console.log('--- Test 2: Striker Moving Backwards Does NOT Touch Puck or Score O
   game.restartMatch();
 
   // Player pulls hand backwards towards their own goal (-Z) to prepare for hit
-  for (let step = 0; step < 30; step++) {
-    const handZ = -0.65 - (step * 0.01); // retreats from -0.65 to -0.95m
+  for (let step = 0; step < 15; step++) {
+    const handZ = -0.82 - (step * 0.01); // retreats from -0.82 to -0.97m
     game.update(1 / 60, { position: { x: 0, z: handZ }, velocity: { x: 0, z: -0.6 } });
   }
 
@@ -134,7 +134,7 @@ console.log('--- Test 3: Forward Hand Strike Successfully Launches Puck Into Opp
   // Player thrusts hand forward towards opponent (+Z)
   let struck = false;
   for (let step = 0; step < 40; step++) {
-    const handZ = -0.65 + (step * 0.015); // advances from -0.65 forward
+    const handZ = -0.82 + (step * 0.015); // advances from -0.82 forward
     game.update(1 / 60, { position: { x: 0, z: handZ }, velocity: { x: 0, z: 2.5 } });
 
     if (game.state === AIR_HOCKEY_STATES.ACTIVE_PLAY) {

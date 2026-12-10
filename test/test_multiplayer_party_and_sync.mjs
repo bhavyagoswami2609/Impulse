@@ -301,11 +301,18 @@ console.log('\n--- Test 5: Simultaneous Match Launch Protocol ---');
   clientApp.multiplayer.role = 'client';
   clientApp.multiplayer.roomId = 'GOLDR';
 
-  // Define startOnlineMatchAsHost logic on hostApp
+  // Define startOnlineMatchAsHost & handleControlPacket logic on hostApp
   hostApp.startOnlineMatchAsHost = function() {
     const discCode = this.gameMode === 'tennis' ? 1.0 : 2.0;
     this.multiplayer.sendControl(CONTROL_ACTIONS.START_MATCH, discCode);
+    this.stateController.resetMatchReadyState();
     this.stateController.startMatch();
+  };
+  hostApp.handleControlPacket = function(packet) {
+    const action = packet[1];
+    if (action === CONTROL_ACTIONS.MATCH_CLICK_READY) {
+      this.stateController.onRemoteMatchClickReady();
+    }
   };
 
   // Define handleControlPacket logic on clientApp
@@ -315,25 +322,66 @@ console.log('\n--- Test 5: Simultaneous Match Launch Protocol ---');
     if (action === CONTROL_ACTIONS.START_MATCH) {
       const disc = param1 === 1.0 ? 'tennis' : 'hockey';
       this.setGameMode(disc);
+      this.stateController.resetMatchReadyState();
       this.stateController.startMatchAsClient();
+    } else if (action === CONTROL_ACTIONS.MATCH_CLICK_READY) {
+      this.stateController.onRemoteMatchClickReady();
+    } else if (action === CONTROL_ACTIONS.MATCH_BEGIN) {
+      this.stateController.onRemoteMatchBegin();
     }
   };
 
-  // Host clicks Start Match
+  // Host clicks Start Match -> enters READY_WAIT (loading before click-to-start), does NOT jump straight into PLAYING
   hostApp.startOnlineMatchAsHost();
 
   assert(hostSentPacket, 'Host must send START_MATCH control packet');
   assert.strictEqual(hostSentPacket[0], 9.0, 'Packet tag is CONTROL (9.0)');
   assert.strictEqual(hostSentPacket[1], 3.0, 'Action is START_MATCH (3.0)');
   assert.strictEqual(hostSentPacket[2], 2.0, 'Discipline param is Hockey (2.0)');
-  assert.strictEqual(hostApp.stateController.state, APP_STATES.PLAYING, 'Host transitions to PLAYING state');
+  assert.strictEqual(hostApp.stateController.state, APP_STATES.READY_WAIT, 'Host must load in READY_WAIT before starting match');
+  assert.strictEqual(hostApp.stateController.isArenaLoading, true, 'Host arena loading phase starts active');
 
   // Client receives packet over WebRTC DataChannel
   clientApp.handleControlPacket(hostSentPacket);
 
-  assert.strictEqual(clientApp.stateController.state, APP_STATES.PLAYING, 'Client transitions to PLAYING state simultaneously');
+  // Client enters calibration gate in sync with host, then transitions to READY_WAIT (loading)
+  assert(
+    clientApp.stateController.state === APP_STATES.CALIBRATING || clientApp.stateController.state === APP_STATES.READY_WAIT,
+    'Client enters calibration gate or READY_WAIT state'
+  );
+  if (clientApp.stateController.isCalibrating) {
+    clientApp.stateController.closeCalibrationGate(true);
+  }
+
+  assert.strictEqual(clientApp.stateController.state, APP_STATES.READY_WAIT, 'Client transitions to READY_WAIT (loading) instead of instant PLAYING');
   assert.strictEqual(clientApp.gameMode, 'hockey', 'Client discipline matches host');
-  console.log('✓ PASS: Host match start synchronizes with client simultaneously without desync');
+
+  // Finish loading on both peers and verify clicking screen is still required
+  hostApp.stateController.finishArenaLoading();
+  clientApp.stateController.finishArenaLoading();
+  assert.strictEqual(hostApp.stateController.state, APP_STATES.READY_WAIT, 'Host stays in READY_WAIT until screen is clicked');
+  assert.strictEqual(clientApp.stateController.state, APP_STATES.READY_WAIT, 'Client stays in READY_WAIT until screen is clicked');
+
+  // Wire bi-directional click-ready sync for test
+  let hostClickPacket = null;
+  let clientClickPacket = null;
+  hostApp.multiplayer.connection = { open: true, send: (buf) => { hostClickPacket = new Float32Array(buf); } };
+  clientApp.multiplayer.connection = { open: true, send: (buf) => { clientClickPacket = new Float32Array(buf); } };
+
+  // Host clicks screen first -> waits for opponent
+  hostApp.stateController.confirmReadyClick();
+  assert.strictEqual(hostApp.stateController.localClickReady, true);
+  assert.strictEqual(hostApp.stateController.state, APP_STATES.READY_WAIT, 'Host waits for Client to click screen');
+  clientApp.handleControlPacket(hostClickPacket);
+
+  // Client clicks screen -> both transition into PLAYING!
+  clientApp.stateController.confirmReadyClick();
+  assert.strictEqual(clientClickPacket[1], CONTROL_ACTIONS.MATCH_CLICK_READY);
+  hostApp.handleControlPacket(clientClickPacket);
+
+  assert.strictEqual(hostApp.stateController.state, APP_STATES.PLAYING, 'Host transitions to PLAYING after both click screen');
+  assert.strictEqual(clientApp.stateController.state, APP_STATES.PLAYING, 'Client transitions to PLAYING simultaneously');
+  console.log('✓ PASS: Host & Client load arena and wait for screen click before entering PLAYING simultaneously');
 }
 
 // --------------------------------------------------------------------------

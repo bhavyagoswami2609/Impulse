@@ -168,12 +168,12 @@ export class TableTennisScene {
     this.scene.add(this.hockeyTable);
 
     this.striker1 = createAirHockeyStriker('p1');
-    this.striker1.position.set(0, AIR_HOCKEY_TABLE_HEIGHT, -0.65);
+    this.striker1.position.set(0, AIR_HOCKEY_TABLE_HEIGHT, -0.88);
     this.striker1.visible = false;
     this.scene.add(this.striker1);
 
     this.striker2 = createAirHockeyStriker('p2');
-    this.striker2.position.set(0, AIR_HOCKEY_TABLE_HEIGHT, 0.65);
+    this.striker2.position.set(0, AIR_HOCKEY_TABLE_HEIGHT, 0.88);
     this.striker2.visible = false;
     this.scene.add(this.striker2);
 
